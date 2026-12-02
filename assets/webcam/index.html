@@ -87,6 +87,8 @@
 </section>
 </aside>
 </div>
+<section id="care-panel" class="section" hidden aria-labelledby="care-title"><div class="section-head"><h2 id="care-title">提醒后的处置</h2><small>本机模拟执行</small></div>
+<ol id="care-history" class="events"></ol><p id="care-message" role="status"></p></section>
 <details id="agent-details" class="panel" hidden><summary>Agent 决策历史与调试</summary><div class="panel-content">
  <p id="agent-history-status" role="status"></p><ol id="agent-history" class="agent-history-list"><li>暂无持久决策结果</li></ol>
  <div class="detail-values"><p id="agent-provider">provider / model：—</p><p id="agent-head">识别层：—</p><p id="agent-reason">原因：—</p><p id="agent-stage">资源阶段：—</p><p id="agent-run-id">run：—</p></div>
@@ -250,6 +252,7 @@ function renderAgentReadout(result,label,windowLabel){
 function renderAgentProjection(latest){
  latestAgentView=latest;latestAgentError=null;
  if(videoReview.time!==null)return;
+ renderCareTimeline(latest);
  const projection=latest?.projection||{},run=activeAgentRun;
  const configuredProvider=latest?.provider_status||run?.provider_status||{};
  const stopped=(latest?.run_status||run?.status)==='stopped';
@@ -313,7 +316,42 @@ function renderAgentHistory(items){
   return row});
  $('agent-history').replaceChildren(...(nodes.length?nodes:[Object.assign(document.createElement('li'),{textContent:'暂无持久决策结果'})]));
 }
+function renderCareTimeline(latest){
+ const panel=$('care-panel'),list=$('care-history'),items=latest?.care_events;
+ if(!Array.isArray(items)){panel.hidden=true;return}
+ const runId=latest.run_id,signature=JSON.stringify([runId,items]);
+ panel.hidden=false;
+ if(panel.dataset.view===signature)return;
+ panel.dataset.view=signature;list.replaceChildren();
+ $('care-message').textContent=items.length?'':'等待本次 Agent 的提醒事件';
+ const outcomes={observed_standing:'观察到直立',returned_to_seated:'回到坐姿',observation_lost:'目标中断，结果未知',
+  observation_timeout:'观察超时，结果未知',persistent_visible_risk:'倾斜下降线索持续',fall_confirmed:'已确认跌倒'};
+ for(const episode of items){
+  const li=document.createElement('li');
+  for(const receipt of episode.actions){
+   const line=document.createElement('p');
+   line.textContent=fmtTime(receipt.source_time_s)+' · '+(receipt.action==='REQUEST_CHECK'?'模拟请求照护人员查看':'模拟提醒站稳');li.append(line);
+  }
+  if(episode.outcome){
+   const note=document.createElement('p');note.textContent=fmtTime(episode.observed_at_s)+' · '+(outcomes[episode.outcome]||episode.outcome);li.append(note);
+  }
+  if(episode.handoff){const note=document.createElement('p');note.textContent='照护人员已模拟接手';li.append(note)}
+  else if(episode.actions.some(a=>a.action==='REQUEST_CHECK')){
+   const button=document.createElement('button');button.type='button';button.textContent='模拟接手此请求';
+   button.onclick=async()=>{
+    if(activeAgentRun?.run_id!==runId)return;
+    button.disabled=true;
+    try{await agentRequest('/api/v1/agent/runs/'+runId+'/care/'+episode.event_id+'/accept','POST',{});
+     if(activeAgentRun?.run_id===runId)pollAgentRun(activeAgentRun,agentPollGeneration);
+    }catch(error){if(activeAgentRun?.run_id===runId){$('care-message').textContent='接手失败：'+error.message;button.disabled=false}}
+   };
+   li.append(button);
+  }
+  list.append(li);
+ }
+}
 function clearAgentDisplay(){
+ $('care-panel').hidden=true;
  renderAgentProbabilities(null);
  $('agent-result-scope').hidden=true;
  $('agent-probability-kind').hidden=true;$('agent-window').hidden=true;
@@ -901,6 +939,7 @@ function rememberVideoFrame(t,frame){
 function renderVideoReviewDecision(){
  const t=videoReview.time;
  if(t===null)return;
+ $('care-panel').hidden=true;
  let selected=null;
  if(session?.agentEnabled){
   for(const item of agentHistoryCache){

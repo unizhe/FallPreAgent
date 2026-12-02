@@ -41,6 +41,20 @@ function harness() {
   return {context, nodes, run: source => vm.runInContext(source, context)};
 }
 
+test('care panel separates waiting for a check from accepted handoff', () => {
+  const h = harness();
+  const episode = {event_id: 'evt_example', actions: [
+    {source_time_s: 6.5, action: 'STAND_STEADY_REMINDER'},
+    {source_time_s: 7.1, action: 'REQUEST_CHECK'}
+  ], outcome: 'persistent_visible_risk', observed_at_s: 7.1};
+  h.run('renderCareTimeline('+JSON.stringify({run_id:'r',care_events:[episode]})+')');
+  const items=h.nodes.get('care-history').children;
+  assert.equal(items[0].children.at(-1).tag, 'button');
+  episode.handoff = {status: 'accepted', simulated: true};
+  h.run('renderCareTimeline('+JSON.stringify({run_id:'r',care_events:[episode]})+')');
+  assert.equal(h.nodes.get('care-history').children[0].children.at(-1).textContent, '照护人员已模拟接手');
+});
+
 test('production renderers label synthetic and model probabilities with each result origin', () => {
   const h = harness();
   const latestBase = {

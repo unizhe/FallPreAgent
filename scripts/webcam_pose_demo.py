@@ -31,6 +31,7 @@ from fallpre.weekly.action_v7 import CompletionModel
 from fallpre.weekly.perception_semantics import decision_context
 from fallpre.weekly.webcam_actions import LiveActions
 from fallpre.weekly.webcam_behavior import BehaviorAxes, apply_auxiliary_bend
+from fallpre.weekly.webcam_care_cue import TiltedDescentCue
 from fallpre.weekly.webcam_fall import LiveFallDetector
 from fallpre.weekly.webcam_fall_handoff import LiveFallHandoff
 from fallpre.weekly.webcam_fall_target import LiveFallSubject
@@ -65,6 +66,7 @@ class LiveSession:
                  fusion_enabled=False, fall_temporal_enabled=False, fall_event_fusion=False):
         self.actions = LiveActions(action_model)
         self.behavior = BehaviorAxes()
+        self.care_cue = TiltedDescentCue()
         self.risk_points = LiveRiskTransitionPoints()
         self.fall = LiveFallDetector()
         self.fall_target = LiveFallSubject()
@@ -166,6 +168,8 @@ class LiveSession:
             source_time, action, result['behavior'],
             result['fall'] if self.fall_mode == 'rgb' else {}, result.get('rgb_diagnostics', {}),
             camera_stable=quality['camera_stable'])
+        result['body_risk'] = self.care_cue.update(source_time, result['persons'], action,
+                                                  quality['camera_stable'], result['width'], result['height'])
         result['decision_context'] = decision_context(result, source_time)
 
 
@@ -393,8 +397,8 @@ def decode_frame(body):
 def make_handler(engine, port, token, agent_runtime=None):
     allowed_hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
     allowed_origins = {f'http://{h}' for h in allowed_hosts}
-    page = (ROOT / 'assets/webcam/index.html').read_text().replace('__SESSION_TOKEN__', token)
-    recording_script = (ROOT / 'assets/webcam/recording.js').read_text()
+    page = (ROOT / 'assets/webcam/index.html').read_text(encoding='utf-8').replace('__SESSION_TOKEN__', token)
+    recording_script = (ROOT / 'assets/webcam/recording.js').read_text(encoding='utf-8')
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -574,6 +578,11 @@ def make_handler(engine, port, token, agent_runtime=None):
                             source_type=body.get('source_type'))
                         result['duplicate'] = duplicate
                         return self.reply(200 if duplicate else 201, result)
+                    care_match = re.fullmatch(r'/api/v1/agent/runs/(run-[a-f0-9]{32})/care/(evt_[a-f0-9]{16})/accept', parsed.path)
+                    if care_match:
+                        if body:
+                            raise AgentApiError(422, 'INVALID_BODY', 'accept body must be empty')
+                        return self.reply(200, agent_runtime.accept_care_check(care_match[1], client_session_id, care_match[2]))
                     stop_match = re.fullmatch(r'/api/v1/agent/runs/(run-[a-f0-9]{32})/stop', parsed.path)
                     if stop_match:
                         if body:

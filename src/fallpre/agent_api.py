@@ -10,11 +10,15 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .adapters.aliyun_decision import DecisionProviderError
+from .care_loop import CareLoop
+from .event_store import EventStore
+from .state_store import StateStore
 from .decision_config import DecisionConfig
 from .decision_evidence import canonical_json
 from .decision_loop import DecisionLoop, DecisionWorker
@@ -433,12 +437,19 @@ class _OwnerThread:
 
     def _serve(self) -> None:
         loop = None
+        resources = ExitStack()
         try:
             loop = DecisionLoop(self.database_path, config=self.config, provider=self.provider,
                                 service_instance_id=self.service_instance_id,
                                 enable_network=self.enable_network)
+            resources.callback(loop.close)
+            care_path = self.database_path + '.care.sqlite3'
+            events = resources.enter_context(EventStore(care_path))
+            actions = resources.enter_context(closing(StateStore(care_path)))
+            care = resources.enter_context(closing(CareLoop(events, actions)))
             self._ready.set_result(True)
         except BaseException as error:
+            resources.close()
             self._ready.set_exception(error)
             return
         try:
@@ -452,7 +463,13 @@ class _OwnerThread:
                 if not future.set_running_or_notify_cancel():
                     continue
                 try:
-                    if method == "feedback_for_run":
+                    if method == "care_observe":
+                        result = care.observe_live(*args)
+                    elif method == "care_history":
+                        result = care.webcam_history(*args)
+                    elif method == "care_accept":
+                        result = care.accept_webcam_check(*args)
+                    elif method == "feedback_for_run":
                         decision_id, run_id, session_id, stream_id, payload = args
                         if not self._runtime_store.feedback_belongs_to_run(
                                 decision_id, run_id, session_id, stream_id):
@@ -472,7 +489,7 @@ class _OwnerThread:
                     if not future.done():
                         future.set_exception(error)
         finally:
-            loop.close()
+            resources.close()
 
     def attach_run_store(self, store: AgentRunStore) -> None:
         self._runtime_store = store
@@ -674,7 +691,7 @@ class AgentRuntime:
                                         response=result, envelope=envelope)
 
     def register_envelope(self, run: dict[str, Any], envelope: dict[str, Any], *,
-                          result: dict[str, Any] | None = None) -> dict[str, Any]:
+                          result: dict[str, Any] | None = None, replay_care: bool = True) -> dict[str, Any]:
         current_run = self.runs.get_run(run["run_id"], run["client_session_id"])
         allow_task = current_run["status"] == "active"
         receipt = self.owner.call(
@@ -684,6 +701,8 @@ class AgentRuntime:
         )
         if receipt.get("task_id"):
             self._scheduler_wake.set()
+        if (replay_care and allow_task and not receipt.get('stale') and result and 'body_risk' in result):
+            self.owner.call('care_observe', run['session_id'], run['stream_id'], result)
         projection = self.owner.call("latest", run["session_id"], run["stream_id"])
         status = "stale" if not allow_task or receipt.get("stale") else "pending" if receipt.get("task_id") else (
             "insufficient" if receipt.get("missing_reasons") else
@@ -758,7 +777,7 @@ class AgentRuntime:
                 except BaseException:
                     pass
             try:
-                receipt = self.register_envelope(run, item["envelope"], result=item["response"][1])
+                receipt = self.register_envelope(run, item["envelope"], result=item["response"][1], replay_care=False)
                 self.runs.finish_agent_registration(run_id=run["run_id"], source_time=item["source_time"],
                                                     response=item["response"][1], agent_receipt=receipt)
             except BaseException as error:
@@ -786,7 +805,15 @@ class AgentRuntime:
         return {"schema_version": "agent-latest.v1", "run_id": run_id, "run_status": run["status"],
                 "source_type": run["source_type"], "feedback": feedback,
                 "provider_status": self.public_status(),
+                "care_events": self.owner.call('care_history', run['session_id'], run['stream_id']),
                 "projection": projection}
+
+    def accept_care_check(self, run_id, client_session_id, event_id):
+        run = self.runs.get_run(run_id, client_session_id)
+        try:
+            return self.owner.call('care_accept', run['session_id'], run['stream_id'], event_id)
+        except ValueError as exc:
+            raise AgentApiError(409, 'NO_CARE_CHECK', 'no simulated check to accept') from exc
 
     def decisions_after(self, run_id: str, client_session_id: str, *, after_id: int, limit: int) -> dict[str, Any]:
         run = self.runs.get_run(run_id, client_session_id)
