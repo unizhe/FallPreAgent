@@ -185,7 +185,7 @@ class PoseEngine:
                  agent_enabled=False, decision_head_variant='cd'):
         if fall_event_fusion and fall_mode != 'rgb':
             raise ValueError('Event fusion requires RGB handoff mode')
-        fall_temporal_enabled = fall_temporal_enabled or fall_event_fusion or agent_enabled
+        fall_temporal_enabled = fall_temporal_enabled or fall_event_fusion or (agent_enabled and temporal_enabled)
         self.fall_event_fusion_enabled = fall_event_fusion
         if (fusion_enabled or fall_temporal_enabled) and not temporal_enabled:
             raise ValueError('融合旁路需要启用 ST-GCN++ 时序分支')
@@ -199,6 +199,7 @@ class PoseEngine:
             raise ValueError('不支持的跌倒模式')
         self.default_fall_mode = fall_mode
         self.agent_enabled = bool(agent_enabled)
+        self.pose_care_default = agent_enabled and not temporal_enabled and fall_mode == 'pose'
         self.decision_head_variant = decision_head_variant
         self.agent_temporal_error = None
         self.agent_head_metadata = {}
@@ -238,7 +239,7 @@ class PoseEngine:
 
     def temporal_status(self):
         service = getattr(self, 'temporal_service', None)
-        if service is None and self.agent_enabled:
+        if service is None and self.agent_enabled and not getattr(self, 'pose_care_default', False):
             return dict(enabled=True, ready=False, mode='unavailable', reason_code='ST_RUNTIME_UNAVAILABLE',
                         reason_type=self.agent_temporal_error)
         return service.status() if service is not None else dict(enabled=False, ready=False, mode='disabled')
@@ -634,6 +635,7 @@ def make_handler(engine, port, token, agent_runtime=None):
                                            fall_event_fusion=engine.fall_event_fusion_status(),
                                            personal_video_finetuning=False,
                                            comparison_report_url=(COMPARISON_REPORT_URL if COMPARISON_REPORT.is_file() else None),
+                                           pose_care_default=getattr(engine, 'pose_care_default', False),
                                            agent=(agent_runtime.public_status() if agent_runtime else None),
                                            external_alerts=False))
             return self.reply(404, dict(error='Not found'))
@@ -849,7 +851,7 @@ def main():
         parser.error('--raise-agent-http-budget requires --provider aliyun')
     if (args.fusion_shadow or args.fall_temporal_shadow or args.fall_event_fusion) and args.no_temporal:
         parser.error('Temporal fusion requires the temporal branch')
-    if args.agent_enabled and args.no_temporal:
+    if args.agent_enabled and args.no_temporal and (args.fall_mode != 'pose' or args.provider not in (None, 'off')):
         parser.error('The Agent video path requires the ST-GCN++ temporal branch')
     if args.enable_network and args.provider != 'aliyun':
         parser.error('--enable-network requires an explicit --provider aliyun')

@@ -8,7 +8,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 
 from .event_interface import EventInterface
-from .event_store import AUTHORITY, EventStore
+from .event_store import AUTHORITY, POSE_AUTHORITY, EventStore
 from .execution import ExecutionService
 from .schemas import RiskDecision, Snapshot
 from .state_store import StateStore
@@ -84,6 +84,11 @@ def live_perception_payload(stream, result):
         temporal_status=result.get('temporal', {}).get('status'),
         head=result.get('tail_process_shadow', {}).get('head'),
     ))
+    if result.get('fall_mode') == 'pose':
+        f = result['fall']
+        active = f.get('current_event_id') if f.get('current_target_confirmed') else None
+        linked = f.get('event_id') if payload['event']['recovery_confirmed'] else active
+        payload['event'].update(alarm_authority=POSE_AUTHORITY, event_key=f'{stream}/{linked}' if linked else None)
     if 'body_risk' in result:
         payload['body_risk'] = result['body_risk']
         # A fresh geometric observation does not require a completed ST window.
@@ -176,7 +181,7 @@ class CareLoop:
         """Recent simulated interventions in this run; human acceptance is a separate receipt."""
         episodes = []
         for row in self.actions.conn.execute(
-            "SELECT id,binding FROM events WHERE person=? AND branch='reminder' ORDER BY rowid DESC LIMIT 12",
+            "SELECT id,binding FROM events WHERE person=? AND branch IN ('reminder','alarm') ORDER BY rowid DESC LIMIT 12",
             (stream,),
         ):
             key = row['binding']
@@ -190,6 +195,12 @@ class CareLoop:
                 receipt = json.loads(item['body'])
                 actions.append(dict(action=receipt['action_type'], status=receipt['status'],
                                     source_time_s=json.loads(item['decision'])['issued_at_s']))
+                if receipt['action_type'] == 'FALL_ALARM':
+                    delivery = self.events.db.execute(
+                        'SELECT receipt FROM perception_simulated_deliveries WHERE event_key=?', (key,)).fetchone()
+                    if delivery:
+                        actions[-1].update(local_receipt=json.loads(delivery[0]),
+                                           source_event_id=json.loads(key)[2].removeprefix(stream + '/'))
             fb = self.events.db.execute('SELECT body FROM care_feedback WHERE key=?', (key,)).fetchone()
             feedback = json.loads(fb[0]) if fb else {}
             episodes.append(dict(event_id=row['id'], actions=actions, outcome=feedback.get('outcome'),

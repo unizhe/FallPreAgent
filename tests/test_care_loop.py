@@ -55,6 +55,27 @@ def test_reminder_does_not_suppress_alarm(loop):
     assert loop.observe('session', row(1.2, 'confirmed'))['executions'][0]['action_type'] == 'FALL_ALARM'
 
 
+def test_live_pose_recovery_separates_local_alarm_receipts(loop):
+    def observe(t, state, latest=None, active=None, transitions=()):
+        frame = dict(source_time=t, fall_mode='pose', persons=[{}], quality=dict(camera_stable=True),
+                     action=dict(label='unknown', selection=dict(target_epoch=1)),
+                     fall=dict(state=state, event_id=latest, current_event_id=active,
+                               current_target_confirmed=bool(active), transitions=list(transitions)))
+        return loop.observe_live('session', 'camera', frame)
+
+    observe(1, 'suspected')
+    observe(2, 'confirmed', 'fall-0001', 'fall-0001')
+    observe(2, 'confirmed', 'fall-0001', 'fall-0001')
+    observe(3, 'normal', 'fall-0001', transitions=[dict(kind='rearmed', recovery_scope='standing_or_seated',
+                                                         previous_event_id='fall-0001')])
+    observe(4, 'suspected', 'fall-0001')
+    observe(5, 'confirmed', 'fall-0002', 'fall-0002')
+    receipts = [item['actions'][0] for item in loop.webcam_history('session', 'camera')]
+    assert [(a['source_event_id'], a['source_time_s']) for a in receipts] == [('fall-0002', 5), ('fall-0001', 2)]
+    assert all(a['action'] == 'FALL_ALARM' and a['local_receipt']['received_at'] for a in receipts)
+    assert [e['recovery_confirmed'] for e in loop.events.list_events()] == [True, False]
+
+
 @pytest.mark.parametrize('changes', [dict(pose_count=2), dict(camera_stable=False),
                                    dict(target_epoch=2), dict(temporal_status='unobservable')])
 def test_invalid_observation_cannot_remind(loop, changes):

@@ -54,6 +54,7 @@ class LiveFallDetector:
         self._last_display_key = None
         self.events = []
         self.confirmed_events = []
+        self._active_event = None
         self.statistics = dict(updates=0, observable_updates=0, unobservable_updates=0,
                                candidates=0, confirmed=0, recoveries=0, resets=0)
         self._clear_evidence()
@@ -117,8 +118,8 @@ class LiveFallDetector:
                                     target_epoch=target_epoch, reason=reason))
             self._last_display_key = key
         latest = self.confirmed_events[-1] if self.confirmed_events else None
-        current = next((e for e in reversed(self.confirmed_events)
-                        if e['target_epoch'] == target_epoch), None) if target_epoch is not None else None
+        current = self._active_event if target_epoch == self._epoch else None
+        fresh = current is not None and current['t_s'] == t
         return dict(state=state, label=label, text=text, reason=reason, observed=observed,
                     target_epoch=target_epoch, candidate_duration_s=round(self._low_duration, 4),
                     candidate_since_s=self._candidate_since,
@@ -127,6 +128,8 @@ class LiveFallDetector:
                     event_id=latest['event_id'] if latest else None,
                     event_target_epoch=latest['target_epoch'] if latest else None,
                     current_target_confirmed=current is not None,
+                    current_event_id=current['event_id'] if current else None, new_event=fresh,
+                    lifecycle='new_confirmed' if fresh else 'ongoing_confirmed' if state == 'confirmed' else None,
                     metrics=metrics, transitions=deepcopy(self.events[start:]))
 
     def update(self, person, t, width, height, target_epoch, raw_label='unknown',
@@ -140,6 +143,7 @@ class LiveFallDetector:
         self.statistics['updates'] += 1
         if target_epoch is not None and target_epoch != self._epoch:
             self._reset('target_changed', t)
+            self._active_event = None
             self._epoch = target_epoch
         if self._shape is not None and self._shape != (width, height):
             self._reset('image_size_changed', t)
@@ -194,11 +198,17 @@ class LiveFallDetector:
             self.statistics['candidates'] += 1
             self.events.append(dict(kind='candidate', t_s=t, target_epoch=self._epoch,
                                     reason='low_pose' if low else 'descending_pose'))
-        if self._candidate_since is not None and upright and self._recovery_duration >= c.recovery_duration_s - 1e-9:
+        if ((self._candidate_since is not None or self._active_event is not None)
+                and upright and self._recovery_duration >= c.recovery_duration_s - 1e-9):
             self._candidate_since = None
             self._low_duration = 0.0
             self.statistics['recoveries'] += 1
             self.events.append(dict(kind='recovery', t_s=t, target_epoch=self._epoch))
+            if self._active_event is not None:
+                self.events.append(dict(kind='rearmed', t_s=t, target_epoch=self._epoch,
+                                        recovery_scope='standing_or_seated', reason='sustained_upright',
+                                        previous_event_id=self._active_event['event_id']))
+                self._active_event = None
         if self._candidate_since is None and upright:
             self._standing.append((t, features['height'], features['hip_y']))
             while len(self._standing) > 1 and t - self._standing[1][0] >= c.upright_reference_s:
@@ -209,13 +219,14 @@ class LiveFallDetector:
         elif not upright:
             self._standing.clear()
         self._previous_low, self._previous_upright = low, upright
-        current_event = next((e for e in reversed(self.confirmed_events) if e['target_epoch'] == self._epoch), None)
+        current_event = self._active_event
         if (current_event is None and low and self._reference is not None and drop is not None
                 and drop >= c.drop_norm and self._low_duration >= c.confirm_duration_s - 1e-9):
             current_event = dict(kind='confirmed', event_id=f'fall-{len(self.confirmed_events) + 1:04d}',
                                  t_s=t, target_epoch=self._epoch, candidate_since_s=self._candidate_since,
                                  observed_low_duration_s=round(self._low_duration, 4))
             self.confirmed_events.append(current_event)
+            self._active_event = current_event
             self.events.append(deepcopy(current_event))
             self.statistics['confirmed'] += 1
         metrics = dict(features, vertical_drop_norm=drop, height_ratio=height_ratio,

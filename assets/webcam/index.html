@@ -114,7 +114,7 @@
 </section>
 </aside>
 </div>
-<section id="care-panel" class="section" hidden aria-labelledby="care-title"><div class="section-head"><h2 id="care-title">提醒后的处置</h2><small>本机模拟执行</small></div>
+<section id="care-panel" class="section" hidden aria-labelledby="care-title"><div class="section-head"><h2 id="care-title">提醒与报警记录</h2><small>本机模拟执行</small></div>
 <ol id="care-history" class="events"></ol><p id="care-message" role="status"></p></section>
 <details id="agent-details" class="panel" hidden><summary>Agent 决策历史与调试</summary><div class="panel-content">
  <p id="agent-history-status" role="status"></p><ol id="agent-history" class="agent-history-list"><li>暂无持久决策结果</li></ol>
@@ -717,14 +717,16 @@ function renderCareTimeline(latest){
  panel.hidden=false;
  if(panel.dataset.view===signature)return;
  panel.dataset.view=signature;list.replaceChildren();
- $('care-message').textContent=items.length?'':'等待本次 Agent 的提醒事件';
+ $('care-message').textContent=items.length?'':'等待提醒或跌倒报警';
  const outcomes={observed_standing:'观察到直立',returned_to_seated:'回到坐姿',observation_lost:'目标中断，结果未知',
   observation_timeout:'观察超时，结果未知',persistent_visible_risk:'倾斜下降线索持续',fall_confirmed:'已确认跌倒'};
  for(const episode of items){
   const li=document.createElement('li');
   for(const receipt of episode.actions){
    const line=document.createElement('p');
-   line.textContent=fmtTime(receipt.source_time_s)+' · '+(receipt.action==='REQUEST_CHECK'?'模拟请求照护人员查看':'模拟提醒站稳');li.append(line);
+   const label=receipt.action==='FALL_ALARM'?(receipt.local_receipt?'本机已收到模拟跌倒报警 · '+receipt.source_event_id:'模拟跌倒报警待回执'):
+    receipt.action==='REQUEST_CHECK'?'模拟请求照护人员查看':'模拟提醒站稳';
+   line.textContent=fmtTime(receipt.source_time_s)+' · '+label;li.append(line);
   }
   if(episode.outcome){
    const note=document.createElement('p');note.textContent=fmtTime(episode.observed_at_s)+' · '+(outcomes[episode.outcome]||episode.outcome);li.append(note);
@@ -2026,6 +2028,7 @@ function cleanupSession(note,state){
 }
 function handleFailure(error,id){if(run!==id||stopping||error.name==='AbortError')return;stop('测试中断：'+error.message+'。可重新开始。','测试中断 · 结果保留',starting?'startup_error':'inference_error');message('测试中断：'+error.message+'。可重新开始。',true)}
 async function start(recordRequested=false,withAgent=false,acceptanceRequested=false){
+ if(serverStatus?.pose_care_default && $('fall-mode').value==='pose')withAgent=true;
  if(active||starting||stopping||!ready)return;const sourceType=selectedSource(),file=$('video-file').files[0];if(sourceType==='video'&&!file){message('请先选择本地视频。',true);return}
  if(sourceType==='video'&&$('video-replay-mode').value==='realtime_1x'&&$('video-inference-strategy').value!=='serial'){
   message('本轮取帧调度配对固定使用串行 A，请将“同帧检测”设为“姿态与 RGB 串行”。',true);return

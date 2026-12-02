@@ -99,6 +99,14 @@ FALLPRE_TEST_STGCN_MODEL=1 .venv/bin/python -m pytest -q \
 
 ## 3. 摄像头与本地视频演示
 
+已有 YOLO26 姿态权重和 V7 动作模型时，可启用本机 CareLoop 报警：
+
+```sh
+python scripts/webcam_pose_demo.py --port 8782 --fall-mode pose --no-temporal --agent-enabled --provider off
+```
+
+打开 [8782 摄像头网页](http://127.0.0.1:8782/)，点击“开始摄像头”。每次确认跌倒后，“提醒与报警记录”会显示本机模拟报警的回执；同一人持续站稳一秒后可以产生下一次独立报警。
+
 只准备 `camera-rgb` 资源时，先运行视觉基线：
 
 ```bash

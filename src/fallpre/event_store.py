@@ -12,9 +12,11 @@ import hashlib
 import json
 import math
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 AUTHORITY = 'validated_handoff_and_constrained_ST_policy'
+POSE_AUTHORITY = 'local_pose_fall_detector'
 
 
 def _json(value):
@@ -130,11 +132,13 @@ class EventStore:
             if not stale:
                 self.db.execute('INSERT INTO perception_streams VALUES(?,?,?) ON CONFLICT(session_id,stream_id) '
                                 'DO UPDATE SET latest_time=excluded.latest_time', (session_id, stream_id, t))
-            confirmed = event.get('state') == 'confirmed' and event.get('alarm_authority') == AUTHORITY
+            authority = event.get('alarm_authority')
+            recognized = authority in (AUTHORITY, POSE_AUTHORITY)
+            confirmed = event.get('state') == 'confirmed' and recognized
             if key and (not stale or confirmed):
                 recovered = (not stale and event.get('recovery_confirmed') is True
                              and event.get('recovery_status') == 'confirmed'
-                             and event.get('alarm_authority') == AUTHORITY
+                             and recognized
                              and any(tr.get('kind') == 'rearmed'
                                      and tr.get('recovery_scope') == 'standing_or_seated'
                                      and stream_id + '/' + str(tr.get('previous_event_id')) == upstream_key
@@ -204,8 +208,11 @@ class EventStore:
             row = self.db.execute('SELECT * FROM perception_outbox WHERE id=?', (outbox_id,)).fetchone()
             if row is None:
                 raise KeyError(outbox_id)
+            if row['status'] == 'acknowledged':
+                self.db.commit()
+                return json.loads(row['receipt'])
             receipt = _json(dict(mode='simulation_only', event_key=row['event_key'],
-                                 external_action_performed=False))
+                                 received_at=datetime.now(timezone.utc).isoformat(), external_action_performed=False))
             self.db.execute('INSERT OR IGNORE INTO perception_simulated_deliveries VALUES(?,?)',
                             (row['event_key'], receipt))
             self.db.execute("UPDATE perception_outbox SET status='acknowledged',receipt=?,attempts=attempts+1,"

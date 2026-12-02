@@ -181,15 +181,26 @@ def test_candidate_recovers_only_after_sustained_upright():
     assert detector.export()['statistics']['recoveries'] == 1
 
 
-def test_confirmed_event_survives_missing_frames_and_upright_recovery():
+def test_same_target_rearms_only_after_observed_standing_and_keeps_both_events():
     detector = LiveFallDetector()
     event = confirmed(detector)
     out = feed(detector, 2., None)
     assert out['state'] == 'unobservable' and out['event_id'] == event['event_id']
-    for i in range(1, 9):
-        out = feed(detector, 2. + i * .25)
-    assert out['state'] == 'confirmed' and out['event_id'] == event['event_id']
-    assert len(detector.export()['confirmed_events']) == 1
+    for t in (2.25, 2.5, 2.75, 3.):
+        assert feed(detector, t)['current_event_id'] == event['event_id']
+    assert feed(detector, 3.25, 'low')['current_event_id'] == event['event_id']
+    feed(detector, 4., None)
+    for t in (4.25, 4.5, 4.75, 5.):
+        assert feed(detector, t)['current_event_id'] == event['event_id']
+    recovered = feed(detector, 5.25)
+    assert recovered['state'] == 'normal' and recovered['current_event_id'] is None
+    assert recovered['event_id'] == event['event_id']
+    assert any(e.get('previous_event_id') == event['event_id'] for e in recovered['transitions'])
+    for t in (5.5, 5.75, 6., 6.25):
+        assert feed(detector, t, 'low')['state'] == 'suspected'
+    assert feed(detector, 6.5, 'low')['new_event']
+    assert not feed(detector, 6.75, 'low')['new_event']
+    assert [e['event_id'] for e in detector.export()['confirmed_events']] == ['fall-0001', 'fall-0002']
 
 
 @pytest.mark.parametrize('bad_t', [.5, .25, float('nan'), float('inf'), -1])
