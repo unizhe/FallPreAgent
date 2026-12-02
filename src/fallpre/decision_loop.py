@@ -22,7 +22,9 @@ from .decision_contracts import (
     decision_view_from_result,
 )
 from .decision_evidence import DecisionEnvelope, adapt_envelope, canonical_json, sha256_json
+from .decision_freshness import result_currentness_reasons
 from .decision_provider import build_decision_provider
+from .decision_queue_policy import BASELINE_PENDING_QUEUE_POLICY, validate_pending_queue_policy
 from .decision_state import DECISION_PROMPT_VERSION, DECISION_STATE_SCHEMA_VERSION
 from .decision_store import DecisionConflict, DecisionStore, DecisionVersionConflict, InjectedStoreCrash
 from .decision_trace import trace_decision
@@ -54,6 +56,7 @@ class DecisionLoop:
         process_id: str | None = None,
         service_instance_id: str | None = None,
         max_queue: int = 1000,
+        pending_queue_policy: str = BASELINE_PENDING_QUEUE_POLICY,
     ):
         selected_arg = provider.value if isinstance(provider, ProviderMode) else provider
         selected = selected_arg or (config.provider if config else ProviderMode.OFF.value)
@@ -63,6 +66,7 @@ class DecisionLoop:
             raise DecisionLoopError("unsupported decision provider")
         if type(max_queue) is not int or not 1 <= max_queue <= 10_000:
             raise ValueError("max_queue must be an integer from 1 to 10000")
+        self.pending_queue_policy = validate_pending_queue_policy(pending_queue_policy)
         self.config = config or DecisionConfig(provider=selected)
         self.store = store if isinstance(store, DecisionStore) else DecisionStore(store)
         self._owns_store = not isinstance(store, DecisionStore)
@@ -103,6 +107,8 @@ class DecisionLoop:
         end_of_stream: bool = False,
         fail_at: str | None = None,
         allow_task: bool = True,
+        video_schedule: bool = False,
+        camera_schedule: bool = False,
         force_stale: bool = False,
         task_suppression_reason: str | None = None,
     ) -> dict[str, Any]:
@@ -111,7 +117,8 @@ class DecisionLoop:
         envelope_json = item.model_dump(mode="json")
         active = self.store.active_workflow(item.session_id, item.stream_id, self.wall_clock())
         parent_id = None
-        if active:
+        periodic = video_schedule or camera_schedule
+        if active and not periodic:
             summary = item.evidence_summary or {}
             same = (summary.get("action_epoch") == active["action_epoch"]
                     and summary.get("generation") == active["generation"]
@@ -157,15 +164,21 @@ class DecisionLoop:
             "provider": self.provider_mode.value,
             "model": self.config.model,
             "max_attempts": self.config.max_retries + 1,
-            "max_reobservations": self.config.max_reobservations,
+            "max_reobservations": 0 if periodic else self.config.max_reobservations,
             "parent_decision_id": parent_id,
         } if allow_task else None
+        evidence_reasons = list(adaptation.missing_fields)
+        evidence = adaptation.evidence
+        if evidence is not None:
+            evidence_reasons.extend(dict.fromkeys([
+                *evidence.eligibility_reasons, *evidence.conflict_reason_codes, *evidence.geometry_conflict_reason_codes,
+            ]))
         receipt = self.store.record_observation(
             run_id=run_id or self.run_id,
             envelope=envelope_json,
             evidence=evidence_json,
             evidence_digest=adaptation.evidence_digest,
-            missing_reasons=list(adaptation.missing_fields),
+            missing_reasons=evidence_reasons if periodic else adaptation.missing_fields,
             task=task,
             min_interval_s=self.config.min_interval_s,
             max_queue=self.max_queue,
@@ -174,7 +187,12 @@ class DecisionLoop:
             fail_at=fail_at,
             force_stale=force_stale,
             task_suppression_reason=task_suppression_reason,
+            video_schedule=video_schedule,
+            camera_schedule=camera_schedule,
+            pending_queue_policy=self.pending_queue_policy,
         )
+        receipt["evidence_eligible"] = evidence is not None and evidence.eligible
+        receipt["evidence_reasons"] = evidence_reasons
         if receipt["status"] == "duplicate" and receipt.get("decision_id"):
             result = self.store.get_result(receipt["decision_id"])
             if result:
@@ -265,7 +283,8 @@ class DecisionLoop:
         task = self.store.claim_next(now=now, lease_s=lease_s,
                                      provider=self.provider_mode.value, model=self.config.model,
                                      max_queue=self.max_queue,
-                                     network_budget_s=self.config.timeout_s)
+                                     network_budget_s=self.config.timeout_s,
+                                     pending_queue_policy=self.pending_queue_policy)
         if task is None:
             return None
         attempt = task["attempt"]
@@ -599,17 +618,21 @@ class DecisionLoop:
             else:
                 if latest_terminal_row.get("service_instance_id") != self.service_instance_id:
                     reasons.append("RESULT_FROM_PRIOR_PROCESS")
-                elif latest_terminal.source_window.end_s > observation["source_time"]:
-                    reasons.append("RESULT_FROM_FUTURE_SOURCE_WINDOW")
                 else:
-                    source_age = observation["source_time"] - latest_terminal.source_window.end_s
-                    wall_age = now - latest_terminal_row["completed_at"]
-                    if source_age > self.config.max_source_age_s:
-                        reasons.append("RESULT_SOURCE_AGE_EXCEEDED")
-                    elif wall_age < 0 or wall_age > self.config.max_wall_age_s:
-                        reasons.append("RESULT_WALL_AGE_EXCEEDED")
-                    elif latest_evidence.recovery_status.value == "confirmed":
-                        reasons.append("UPSTREAM_RECOVERY_CONFIRMED")
+                    task_row = self.store.task(latest_terminal_row["task_id"])
+                    task_evidence = DecisionEvidence.model_validate(task_row["evidence"])
+                    freshness_reasons = result_currentness_reasons(
+                        task_evidence.model_dump(mode="json"),
+                        latest_evidence.model_dump(mode="json"),
+                        source_window_end_s=latest_terminal.source_window.end_s,
+                        current_source_time_s=observation["source_time"],
+                        result_completed_at=latest_terminal_row["completed_at"],
+                        now=now,
+                        max_source_age_s=self.config.max_source_age_s,
+                        max_wall_age_s=self.config.max_wall_age_s,
+                    )
+                    if freshness_reasons:
+                        reasons.extend(freshness_reasons)
                     else:
                         selected = latest_terminal
         if not selected and latest_evidence and identity_mismatch_found:
@@ -681,7 +704,8 @@ class DecisionWorker:
     def __init__(self, database_path: str, *, config: DecisionConfig, provider: str | ProviderMode = "mock",
                  queue_size: int = 8, max_queue: int = 1000,
                  service_instance_id: str | None = None, enable_network: bool = False,
-                 provider_transport: Any | None = None):
+                 provider_transport: Any | None = None,
+                 pending_queue_policy: str = BASELINE_PENDING_QUEUE_POLICY):
         if type(queue_size) is not int or queue_size < 1:
             raise ValueError("queue_size must be a positive integer")
         if type(max_queue) is not int or not 1 <= max_queue <= 10_000:
@@ -694,6 +718,7 @@ class DecisionWorker:
         self.enable_network = enable_network
         self.provider_transport = provider_transport
         self.max_queue = max_queue
+        self.pending_queue_policy = validate_pending_queue_policy(pending_queue_policy)
         self.service_instance_id = service_instance_id or _DEFAULT_SERVICE_INSTANCE_ID
         if not isinstance(self.service_instance_id, str) or not self.service_instance_id.strip():
             raise ValueError("service_instance_id must be nonempty")
@@ -703,7 +728,8 @@ class DecisionWorker:
     def _serve(self) -> None:
         loop = DecisionLoop(self.database_path, config=self.config, provider=self.provider,
                             max_queue=self.max_queue, service_instance_id=self.service_instance_id,
-                            enable_network=self.enable_network, provider_transport=self.provider_transport)
+                            enable_network=self.enable_network, provider_transport=self.provider_transport,
+                            pending_queue_policy=self.pending_queue_policy)
         try:
             while True:
                 command = self.commands.get()

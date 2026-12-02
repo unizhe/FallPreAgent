@@ -18,6 +18,7 @@ from .adapters.aliyun_decision import DecisionProviderError
 from .decision_config import DecisionConfig
 from .decision_evidence import canonical_json
 from .decision_loop import DecisionLoop, DecisionWorker
+from .decision_queue_policy import BASELINE_PENDING_QUEUE_POLICY, validate_pending_queue_policy
 from .decision_trace import trace_decision
 from .live_decision import live_observation_envelope
 
@@ -415,7 +416,8 @@ class _OwnerThread:
 
     def __init__(self, database_path: str, config: DecisionConfig, provider: str,
                  service_instance_id: str, enable_network: bool,
-                 *, queue_capacity: int = DEFAULT_QUEUE_CAPACITY) -> None:
+                 *, queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
+                 pending_queue_policy: str = BASELINE_PENDING_QUEUE_POLICY) -> None:
         if type(queue_capacity) is not int or queue_capacity < 1:
             raise ValueError("queue_capacity must be a positive integer")
         self.database_path = database_path
@@ -423,6 +425,7 @@ class _OwnerThread:
         self.provider = provider
         self.service_instance_id = service_instance_id
         self.enable_network = enable_network
+        self.pending_queue_policy = validate_pending_queue_policy(pending_queue_policy)
         self.commands: queue.Queue[Any] = queue.Queue(maxsize=queue_capacity)
         self._submit_lock = threading.Lock()
         self._closing = threading.Event()
@@ -436,7 +439,8 @@ class _OwnerThread:
         try:
             loop = DecisionLoop(self.database_path, config=self.config, provider=self.provider,
                                 service_instance_id=self.service_instance_id,
-                                enable_network=self.enable_network)
+                                enable_network=self.enable_network,
+                                pending_queue_policy=self.pending_queue_policy)
             self._ready.set_result(True)
         except BaseException as error:
             self._ready.set_exception(error)
@@ -460,6 +464,8 @@ class _OwnerThread:
                         result = loop.feedback(decision_id, **payload)
                     elif method == "decisions_after":
                         result = loop.list_decisions_after(*args, **kwargs)
+                    elif method == "unfinished_run_tasks":
+                        result = loop.store.unfinished_run_tasks(*args)
                     elif method == "feedback_history":
                         result = loop.store.list_feedback(*args, **kwargs)
                     else:
@@ -527,7 +533,8 @@ class AgentRuntime:
     def __init__(self, config: DecisionConfig, *, provider: str, enable_network: bool,
                  resource_status: dict[str, Any], network_budget: int = DEFAULT_HTTP_SENDS,
                  raise_http_budget: bool = False,
-                 stop_stream: Any | None = None) -> None:
+                 stop_stream: Any | None = None,
+                 pending_queue_policy: str = BASELINE_PENDING_QUEUE_POLICY) -> None:
         database_path = Path(config.db_path)
         if not database_path.is_absolute():
             database_path = Path(__file__).resolve().parents[2] / database_path
@@ -535,6 +542,7 @@ class AgentRuntime:
         self.config = replace(config, db_path=self.database_path, provider=provider)
         self.provider = provider
         self.enable_network = enable_network
+        self.pending_queue_policy = validate_pending_queue_policy(pending_queue_policy)
         self.resource_status = resource_status
         self.stop_stream_callback = stop_stream
         if provider == "aliyun":
@@ -549,7 +557,8 @@ class AgentRuntime:
         self._frame_lock = threading.Lock()
         self._frame_futures: dict[tuple[str, float], Future] = {}
         self.owner = _OwnerThread(self.database_path, self.config, provider,
-                                  self.service_instance_id, enable_network)
+                                  self.service_instance_id, enable_network,
+                                  pending_queue_policy=self.pending_queue_policy)
         self.owner.attach_run_store(self.runs)
         try:
             # Reconcile stream/task state before a worker can claim any durable work.
@@ -565,7 +574,8 @@ class AgentRuntime:
                 transport = _PersistedBudgetTransport(self.runs, HTTPSJsonTransport())
             self.worker = DecisionWorker(self.database_path, config=self.config, provider=provider,
                                          service_instance_id=self.service_instance_id,
-                                         enable_network=enable_network, provider_transport=transport)
+                                         enable_network=enable_network, provider_transport=transport,
+                                         pending_queue_policy=self.pending_queue_policy)
             self._scheduler_thread = threading.Thread(target=self._schedule, name="fallpre-agent-scheduler", daemon=True)
             self._scheduler_thread.start()
 
@@ -587,7 +597,10 @@ class AgentRuntime:
         public = self.config.public_status()
         public["provider"] = self.provider
         public["network_enabled"] = self.enable_network
+        public["pending_queue_policy"] = self.pending_queue_policy
         public["decision_timeout_s"] = self.config.timeout_s
+        if self.provider == "aliyun":
+            public["camera_interval_s"] = self.config.min_interval_s
         public["http_budget"] = self.runs.http_budget()
         public["stages"] = self.resource_status
         return public
@@ -680,6 +693,8 @@ class AgentRuntime:
         receipt = self.owner.call(
             "observe", envelope, run_id=run["run_id"], allow_task=allow_task,
             force_stale=not allow_task,
+            video_schedule=run["source_type"] == "video",
+            camera_schedule=run["source_type"] == "camera" and self.provider == "aliyun",
             task_suppression_reason="RUN_STOPPED_BEFORE_REGISTRATION" if not allow_task else None,
         )
         if receipt.get("task_id"):
@@ -699,6 +714,8 @@ class AgentRuntime:
             "decision_id": receipt.get("decision_id"),
             "task_id": receipt.get("task_id"),
             "status": status,
+            "evidence_eligible": receipt["evidence_eligible"],
+            "evidence_reasons": receipt["evidence_reasons"],
             "schedule_reason": receipt.get("schedule_reason"),
             "missing_reasons": receipt.get("missing_reasons", []),
             "trace": envelope.get("evidence_summary"),
@@ -708,9 +725,11 @@ class AgentRuntime:
         evidence = agent_receipt["trace"] or {}
         trace_decision("observation_registered", run_id=run["run_id"],
                        **{k: agent_receipt[k] for k in ("snapshot_id", "decision_id", "task_id", "status",
-                                                        "schedule_reason", "missing_reasons")},
+                                                        "schedule_reason", "missing_reasons",
+                                                        "evidence_eligible", "evidence_reasons")},
                        source_time_s=envelope["source_time_s"],
-                       **{k: evidence.get(k) for k in ("source_window", "observed_frames",
+                       **{k: evidence.get(k) for k in ("source_window", "action_epoch", "generation",
+                                                       "fall_target_epoch", "observed_frames",
                                                        "person_count", "pose_valid_fraction", "yolo_model_version",
                                                        "temporal_status", "temporal_score", "head_status",
                                                        "head_version", "head_raw_score")})
@@ -790,13 +809,17 @@ class AgentRuntime:
 
     def decisions_after(self, run_id: str, client_session_id: str, *, after_id: int, limit: int) -> dict[str, Any]:
         run = self.runs.get_run(run_id, client_session_id)
+        # Read the queue first so a terminal result cannot slip past a drain poll.
+        unfinished = None
+        if run["source_type"] == "video":
+            unfinished = self.owner.call("unfinished_run_tasks", run_id) if self.worker else 0
         rows = self.owner.call("decisions_after", run_id, run["session_id"], run["stream_id"],
                                after_id=after_id, limit=limit)
         for row in rows:
             row["feedback"] = self.owner.call("feedback_history", row["decision_id"])
         return {"schema_version": "agent-decisions-page.v1", "run_id": run_id,
                 "items": rows, "next_after_id": rows[-1]["cursor"] if rows else after_id,
-                "has_more": len(rows) == limit}
+                "has_more": len(rows) == limit, "unfinished_tasks": unfinished}
 
     def stop_run(self, run_id: str, client_session_id: str) -> dict[str, Any]:
         run = self.runs.stop_run(run_id, client_session_id)

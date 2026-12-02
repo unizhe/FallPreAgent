@@ -27,6 +27,7 @@ function harness() {
       return nodes.get(id);
     },
     document: {createElement: createNode},
+    diagnosticState: {},
     fmtTime: value => Number.isFinite(value) ? `t${value}` : '—',
   });
   vm.runInContext(`
@@ -36,6 +37,11 @@ function harness() {
     let agentFeedbackVersion=0;
     const videoReview={time:null};
     let latestAgentView=null,latestAgentError=null;
+    function recordMainCardUpdate(){}
+    function enrichMainCardFromHistory(){}
+    function afterPagePaint(callback){callback()}
+    function pageDisplayClock(){return {video_source_time_s:0,browser_time_unix_ms:0,browser_time_iso:'2026-01-01T00:00:00.000Z',mode:'realtime'}}
+    const pageMeasurementKeys={history:new Set(),main:new Set(),poll:new Set()};
     ${productionRenderers}
   `, context);
   return {context, nodes, run: source => vm.runInContext(source, context)};
@@ -60,8 +66,10 @@ test('production renderers label synthetic and model probabilities with each res
     kind: h.nodes.get('agent-probability-kind').textContent,
     provider: h.nodes.get('agent-provider').textContent,
   };
-  assert.equal(mockCurrent.probability, '63.0%');
-  assert.match(mockCurrent.kind, /合成测试概率/);
+  assert.equal(mockCurrent.probability, '—');
+  assert.equal(h.nodes.get('agent-answers').hidden,true);
+  assert.match(h.nodes.get('agent-status').textContent,/本地模拟模式/);
+  assert.equal(h.nodes.get('agent-probability-kind').hidden,true);
   assert.match(mockCurrent.provider, /mock \/ mock-fixture-v1/);
   assert.doesNotMatch(mockCurrent.kind, /未校准模型估计/);
 
@@ -78,6 +86,7 @@ test('production renderers label synthetic and model probabilities with each res
     provider: h.nodes.get('agent-provider').textContent,
   };
   assert.equal(aliyunCurrent.probability, '4.0%');
+  assert.equal(h.nodes.get('agent-answers').hidden,false);
   assert.match(aliyunCurrent.kind, /未校准模型估计/);
   assert.match(aliyunCurrent.provider, /aliyun \/ decision-model-preview/);
 
@@ -96,7 +105,8 @@ test('production renderers label synthetic and model probabilities with each res
   const history = h.nodes.get('agent-history').children.map(row => ({
     title: row.children[0].textContent, detail: row.children[1].textContent,
   }));
-  assert.match(history[0].title, /合成测试概率/);
+  assert.match(history[0].title, /本地模拟结果/);
+  assert.doesNotMatch(history[0].title, /%/);
   assert.match(history[0].detail, /provider mock/);
   assert.match(history[1].title, /未校准模型估计/);
   assert.match(history[1].detail, /provider aliyun/);

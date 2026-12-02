@@ -71,6 +71,27 @@ def test_person_pixels_do_not_define_camera_motion():
     assert quality.update(changed, people)['camera_stable'] is True
 
 
+def test_quality_metrics_include_pixels_remaining_after_person_mask():
+    quality = LiveCameraQuality()
+    frame = texture()
+    people = [{'box': [150, 60, 330, 300]}]
+    warmup = quality.update(frame, people, 0.)
+    metrics = warmup['metrics']
+    assert metrics['background_pixels'] < frame.shape[0] * frame.shape[1]
+    assert metrics['background_pixels'] > 0
+    assert 0 <= metrics['dark_fraction'] <= 1
+    assert 0 <= metrics['bright_fraction'] <= 1
+    assert len(metrics['luma_histogram']) == 16
+    assert metrics['dark_cutoff'] == 25
+    assert metrics['bright_cutoff'] == 245
+    assert metrics['lighting_reject_fraction'] == .8
+
+    stable = quality.update(frame, people, .1)
+    assert stable['camera_stable'] is True
+    assert stable['metrics']['background_pixels'] == metrics['background_pixels']
+    assert stable['metrics']['mean_luma'] is not None
+
+
 def test_resolution_change_requires_restart():
     quality = LiveCameraQuality()
     quality.update(texture(), [])

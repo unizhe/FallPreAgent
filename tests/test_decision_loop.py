@@ -13,6 +13,7 @@ from fallpre.care_loop import CareLoop
 from fallpre.decision_config import DecisionConfig
 from fallpre.decision_contracts import DecisionStatus, ProviderResult
 from fallpre.decision_evidence import DecisionEnvelope, synthetic_envelope
+from fallpre.decision_freshness import result_currentness_reasons
 from fallpre.decision_loop import (
     DecisionLoop,
     DecisionLoopError,
@@ -490,6 +491,26 @@ def test_source_age_wall_age_and_restart_age_are_separate(tmp_path):
     restarted.close()
 
 
+def test_result_source_age_starts_at_window_end_not_task_trigger(tmp_path):
+    loop = make_loop(tmp_path / "window-end-age.sqlite3")
+    receipt = loop.observe(env(10, suffix="window-end-anchor"))
+    loop.run_one()
+    evidence = loop.store.task(receipt["task_id"])["evidence"]
+    # The task was triggered at 10.0 s. At 12.4 s that timestamp looks 2.4 s
+    # old, but the source window ended earlier; the shared rule uses that end.
+    reasons = result_currentness_reasons(
+        evidence, evidence, source_window_end_s=9.91, current_source_time_s=12.4,
+        result_completed_at=100.0, now=100.1, max_source_age_s=2.5, max_wall_age_s=5.0,
+    )
+    assert "RESULT_SOURCE_AGE_EXCEEDED" not in reasons
+    too_old = result_currentness_reasons(
+        evidence, evidence, source_window_end_s=9.8, current_source_time_s=12.4,
+        result_completed_at=100.0, now=100.1, max_source_age_s=2.5, max_wall_age_s=5.0,
+    )
+    assert "RESULT_SOURCE_AGE_EXCEEDED" in too_old
+    loop.close()
+
+
 def test_pending_regular_windows_coalesce_and_critical_transitions_are_preserved(tmp_path):
     loop = make_loop(tmp_path / "agent.sqlite3")
     first = loop.observe(env(10, suffix="pending-one"))
@@ -501,29 +522,180 @@ def test_pending_regular_windows_coalesce_and_critical_transitions_are_preserved
     assert third["schedule_reason"] == "CRITICAL_EVENT_TRANSITION"
     assert loop.store.summary_counts()["tasks"] == 2
     assert loop.store.db.execute("SELECT count(*) FROM decision_task_observations").fetchone()[0] == 3
+    baseline_claim = loop.store.claim_next(now=loop.wall_clock(), lease_s=10, provider="mock", model="test-mock")
+    assert baseline_claim["task_id"] == first["task_id"]
     loop.close()
 
 
-def test_bounded_queue_recovers_deferred_critical_transition(tmp_path):
+def test_new_regular_windows_replace_one_pending_task_while_worker_is_running(tmp_path):
+    clock = FakeClock()
+    loop = make_loop(tmp_path / "active-worker-coalesce.sqlite3", clock, pending_queue_policy="candidate")
+    first = loop.observe(env(10, suffix="active-running"))
+    claimed = loop.store.claim_next(now=clock.wall, lease_s=10, provider="mock", model="test-mock")
+    assert claimed["task_id"] == first["task_id"]
+
+    queued = loop.observe(env(12.1, suffix="pending-old"))
+    newest = loop.observe(env(14.2, suffix="pending-new"))
+    assert newest["schedule_reason"] == "COALESCED_TO_LATEST_PENDING_WINDOW"
+    assert queued["task_id"] == newest["task_id"]
+    pending = loop.store.db.execute("SELECT source_time,decision_id,status FROM decision_tasks WHERE task_id=?",
+                                    (newest["task_id"],)).fetchone()
+    assert tuple(pending) == (14.2, newest["decision_id"], "pending")
+
+    critical = loop.observe(env(14.3, suffix="critical", event_state="confirmed", event_key="camera-a/fall-1"))
+    assert critical["schedule_reason"] == "CRITICAL_EVENT_TRANSITION"
+    assert critical["task_id"] != newest["task_id"]
+    assert loop.store.summary_counts()["tasks"] == 3
+    loop.close()
+
+
+def test_superseded_pending_task_is_cancelled_before_provider_start(tmp_path):
+    loop = make_loop(tmp_path / "superseded-pending.sqlite3", pending_queue_policy="candidate")
+    old = loop.observe(env(10, event_state="suspected", event_key="camera-a/fall-1", suffix="old-event"))
+    current = loop.observe(env(10.2, event_state="confirmed", event_key="camera-a/fall-2", suffix="new-event"))
+
+    claimed = loop.store.claim_next(now=loop.wall_clock(), lease_s=10, provider="mock", model="test-mock",
+                                    pending_queue_policy="candidate")
+
+    assert claimed["task_id"] == current["task_id"]
+    old_task = loop.store.task(old["task_id"])
+    assert old_task["status"] == "cancelled"
+    assert old_task["reason"] == "SUPERSEDED_BEFORE_PROVIDER_START"
+    assert loop.store.get_result(old["decision_id"]) is None
+    loop.close()
+
+
+def test_temporary_unobservable_gap_does_not_cancel_pending_task(tmp_path):
+    loop = make_loop(tmp_path / "pending-observation-gap.sqlite3", pending_queue_policy="candidate")
+    pending = loop.observe(env(10, event_state="confirmed", event_key="camera-a/fall-1", suffix="known-event"))
+    gap = env(10.1, sufficient=False, event_state="unobservable", event_key="camera-a/fall-1", suffix="brief-gap")
+    loop.observe(gap)
+
+    claimed = loop.store.claim_next(now=loop.wall_clock(), lease_s=10, provider="mock", model="test-mock",
+                                    pending_queue_policy="candidate")
+
+    assert claimed["task_id"] == pending["task_id"]
+    assert loop.store.task(pending["task_id"])["status"] == "running"
+    loop.close()
+
+
+def test_current_result_is_historical_during_gap_and_recovers_after_same_target_returns(tmp_path):
+    loop = make_loop(tmp_path / "current-gap-recovery.sqlite3")
+    ready = loop.observe(env(10, event_state="confirmed", event_key="camera-a/fall-1", suffix="before-gap"))
+    loop.run_one()
+    assert loop.latest("session-a", "camera-a")["current_applicable"] is True
+
+    gap = env(10.1, sufficient=False, event_state="unobservable", event_key="camera-a/fall-1", suffix="gap")
+    loop.observe(gap)
+    assert loop.latest("session-a", "camera-a")["current_applicable"] is False
+    assert loop.latest("session-a", "camera-a")["historical_result"]["decision_id"] == ready["decision_id"]
+
+    loop.observe(env(10.2, event_state="confirmed", event_key="camera-a/fall-1", suffix="same-target-restored"))
+    restored = loop.latest("session-a", "camera-a")
+    assert restored["current_applicable"] is True
+    assert restored["current"]["decision_id"] == ready["decision_id"]
+    loop.close()
+
+
+def test_true_target_generation_switch_cancels_old_pending_task(tmp_path):
+    loop = make_loop(tmp_path / "target-switch-pending.sqlite3", pending_queue_policy="candidate")
+    old = loop.observe(env(10, generation=2, event_state="confirmed", event_key="camera-a/fall-1",
+                          suffix="old-target"))
+    new = loop.observe(env(12.1, generation=3, event_state="confirmed", event_key="camera-a/fall-1",
+                          suffix="new-target"))
+    claimed = loop.store.claim_next(now=loop.wall_clock(), lease_s=10, provider="mock", model="test-mock",
+                                    pending_queue_policy="candidate")
+    assert claimed["task_id"] == new["task_id"]
+    assert loop.store.task(old["task_id"])["reason"] == "SUPERSEDED_BEFORE_PROVIDER_START"
+    loop.close()
+
+
+def test_baseline_keeps_distinct_regular_arrivals_while_worker_is_running(tmp_path):
+    clock = FakeClock()
+    loop = make_loop(tmp_path / "baseline-active-worker.sqlite3", clock)
+    first = loop.observe(env(10, suffix="active"))
+    assert loop.store.claim_next(now=clock.wall, lease_s=10, provider="mock", model="test-mock")
+    queued = loop.observe(env(12.1, suffix="queued-one"))
+    newer = loop.observe(env(14.2, suffix="queued-two"))
+    assert queued["schedule_reason"] == newer["schedule_reason"] == "SCHEDULED"
+    assert queued["task_id"] != newer["task_id"]
+    rows = loop.store.db.execute("SELECT task_id,status FROM decision_tasks ORDER BY created_at,task_id").fetchall()
+    assert len(rows) == 3
+    assert sum(row["status"] == "pending" for row in rows) == 2
+    loop.close()
+
+
+def test_bounded_queue_cancels_stale_and_recovers_critical_in_same_claim(tmp_path):
     loop = DecisionLoop(tmp_path / "agent.sqlite3", run_id="test-run", config=config(), provider="mock",
-                        max_queue=1)
-    first = loop.observe(env(10, suffix="queue-capacity-normal"))
+                        max_queue=1, pending_queue_policy="candidate")
+    first = loop.observe(env(10, suffix="queue-capacity-old", event_state="suspected",
+                             event_key="camera-a/fall-1"))
     deferred = env(10.1, suffix="queue-capacity-critical", event_state="confirmed",
-                   event_key="camera-a/fall-1")
+                   event_key="camera-a/fall-2")
     queued = loop.observe(deferred)
     assert queued["schedule_reason"] == "QUEUE_FULL"
     assert queued["task_id"] is None
     assert loop.store.summary_counts()["tasks"] == 1
-    assert loop.run_one()["status"] == "accepted"
-    assert loop.store.summary_counts()["tasks"] == 1
-    assert loop.run_one()["status"] == "accepted"
+    # claim_next cancels the superseded slot, restores the deferred event, and
+    # claims it before returning from this same queue-consumption iteration.
+    outcome = loop.run_one()
+    assert outcome["status"] == "accepted"
+    assert outcome["decision_id"] == queued["decision_id"]
     saved = loop.store.observations(session_id="session-a")
     deferred_row = next(row for row in saved if row["envelope"]["source_time_s"] == 10.1)
     assert deferred_row["schedule_reason"] == "BACKPRESSURE_RECOVERED"
     assert deferred_row["task_id"] is not None
     assert loop.store.summary_counts()["tasks"] == 2
-    assert loop.store.summary_counts()["accepted_results"] == 2
-    assert loop.store.task(first["task_id"])["status"] == "completed"
+    assert loop.store.summary_counts()["accepted_results"] == 1
+    assert loop.store.task(first["task_id"])["status"] == "cancelled"
+    assert loop.store.task(first["task_id"])["reason"] == "SUPERSEDED_BEFORE_PROVIDER_START"
+    attempts = loop.store.db.execute("SELECT task_id,attempt_no FROM decision_attempts ORDER BY task_id").fetchall()
+    assert [(row["task_id"], row["attempt_no"]) for row in attempts] == [(deferred_row["task_id"], 1)]
+    assert loop.store.db.execute("SELECT count(*) FROM decision_tasks WHERE status='pending'").fetchone()[0] == 0
+    assert loop.store.db.execute("SELECT count(*) FROM decision_observations WHERE schedule_reason='QUEUE_FULL'").fetchone()[0] == 0
+    loop.close()
+
+
+def test_default_policy_recovers_deferred_critical_in_same_claim_after_capacity_release(tmp_path):
+    loop = DecisionLoop(tmp_path / "baseline-recovery.sqlite3", run_id="test-run", config=config(), provider="mock",
+                        max_queue=1)
+    first = loop.observe(env(10, suffix="slot-filler"))
+    deferred = loop.observe(env(10.1, suffix="deferred-critical", event_state="confirmed",
+                               event_key="camera-a/fall-2"))
+    assert deferred["schedule_reason"] == "QUEUE_FULL"
+    # Exercise the recovery branch after an independent queue release. The
+    # baseline policy must restore and claim the deferred task in this call.
+    loop.store.db.execute("UPDATE decision_tasks SET status='cancelled',reason='TEST_CAPACITY_RELEASE' WHERE task_id=?",
+                          (first["task_id"],))
+    outcome = loop.run_one()
+    assert outcome["status"] == "accepted"
+    assert outcome["decision_id"] == deferred["decision_id"]
+    assert outcome["task_id"] is not None
+    assert loop.store.task(first["task_id"])["attempt"] == 0
+    attempts = loop.store.db.execute("SELECT count(*) FROM decision_attempts WHERE task_id=?",
+                                     (outcome["task_id"],)).fetchone()[0]
+    assert attempts == 1
+    assert loop.store.db.execute("SELECT count(*) FROM decision_tasks WHERE status='pending'").fetchone()[0] == 0
+    assert loop.store.db.execute("SELECT count(*) FROM decision_observations WHERE schedule_reason='QUEUE_FULL'").fetchone()[0] == 0
+    loop.close()
+
+
+def test_pending_task_survives_missing_evidence_then_result_recovers_current(tmp_path):
+    loop = make_loop(tmp_path / "missing-evidence-recovery.sqlite3")
+    pending = loop.observe(env(10, event_state="confirmed", event_key="camera-a/fall-1", suffix="known"))
+    missing = env(10.1, suffix="evidence-missing")
+    missing.pop("evidence_summary")
+    missing["perception"].pop("identity")
+    loop.observe(missing)
+    assert loop.store.task(pending["task_id"])["status"] == "pending"
+    assert loop.latest("session-a", "camera-a")["current_applicable"] is False
+
+    restored = loop.observe(env(10.2, event_state="confirmed", event_key="camera-a/fall-1", suffix="restored"))
+    assert restored["schedule_reason"] == "CRITICAL_EVENT_TRANSITION"
+    loop.run_pending()
+    view = loop.latest("session-a", "camera-a")
+    assert view["current_applicable"] is True
+    assert view["fall_probability"] == 0.86
     loop.close()
 
 
@@ -1028,3 +1200,78 @@ def test_envelope_rejects_nan_and_incomplete_legacy_fields_are_not_fabricated():
     assert adapted.evidence is None
     assert "action_epoch" in adapted.missing_fields
     assert "generation" in adapted.missing_fields
+
+
+def test_candidate_policy_keeps_video_windows_distinct_from_ordinary_pending_merge(tmp_path):
+    # The ordinary camera path coalesces eligible pending regular work under
+    # candidate policy. Safari file runs take video_schedule=True and keep
+    # their source-time rolling windows as distinct tasks.
+    with make_loop(tmp_path / "ordinary-candidate.sqlite3", pending_queue_policy="candidate") as ordinary:
+        first = ordinary.observe(env(10.0, suffix="ordinary-one"))
+        second = ordinary.observe(env(12.5, suffix="ordinary-two"))
+        assert second["schedule_reason"] == "COALESCED_TO_LATEST_PENDING_WINDOW"
+        assert second["task_id"] == first["task_id"]
+        assert ordinary.store.summary_counts()["tasks"] == 1
+
+    with make_loop(tmp_path / "video-candidate.sqlite3", pending_queue_policy="candidate") as loop:
+        first_envelope = DecisionEnvelope.model_validate(env(t=10.0))
+        first = loop.observe(first_envelope, video_schedule=True)
+        same_window = first_envelope.model_copy(update={"source_time_s": 10.1})
+        repeated = loop.observe(same_window, video_schedule=True)
+        assert repeated["schedule_reason"] == "VIDEO_WINDOW_DUPLICATE"
+        assert repeated["task_id"] is None
+
+        next_window = DecisionEnvelope.model_validate(env(t=12.5, suffix="next-video-window"))
+        second = loop.observe(next_window, video_schedule=True)
+        assert second["schedule_reason"] == "SCHEDULED"
+        assert second["task_id"] != first["task_id"]
+
+        higher_risk = next_window.model_copy(update={
+            "source_time_s": 12.6,
+            "perception": {**next_window.perception, "local_reminder_level": 1},
+        })
+        critical = loop.observe(higher_risk, video_schedule=True)
+        assert critical["schedule_reason"] == "CRITICAL_EVENT_TRANSITION"
+        assert critical["task_id"] not in {first["task_id"], second["task_id"]}
+        assert loop.store.unfinished_run_tasks("test-run") == 3
+        assert loop.run_one()["task_id"] == critical["task_id"]
+        assert loop.store.unfinished_run_tasks("test-run") == 2
+
+
+def test_video_deduplicates_unchanged_windows_and_claims_escalation_first(tmp_path):
+    with make_loop(tmp_path / "agent.sqlite3", pending_queue_policy="candidate") as loop:
+        first_envelope = DecisionEnvelope.model_validate(env(t=10.0))
+        first = loop.observe(first_envelope, video_schedule=True)
+        same_window = first_envelope.model_copy(update={"source_time_s": 10.1})
+        repeated = loop.observe(same_window, video_schedule=True)
+        assert repeated["schedule_reason"] == "VIDEO_WINDOW_DUPLICATE"
+        assert repeated["task_id"] is None
+
+        higher_risk = same_window.model_copy(update={
+            "source_time_s": 10.2,
+            "perception": {**same_window.perception, "local_reminder_level": 1},
+        })
+        critical = loop.observe(higher_risk, video_schedule=True)
+        assert critical["schedule_reason"] == "CRITICAL_EVENT_TRANSITION"
+        assert loop.store.unfinished_run_tasks("test-run") == 2
+        assert loop.run_one()["task_id"] == critical["task_id"]
+        assert loop.run_one()["task_id"] == first["task_id"]
+        assert loop.store.unfinished_run_tasks("test-run") == 0
+
+
+def test_camera_interval_skips_bad_evidence_and_prioritizes_new_event(tmp_path):
+    loop = make_loop(tmp_path / "camera.sqlite3", config=config(min_interval_s=5.0))
+    try:
+        def check(t, **kwargs):
+            return loop.observe(env(t, **kwargs), camera_schedule=True)["schedule_reason"]
+
+        assert check(9, sufficient=False) == "CAMERA_EVIDENCE_INSUFFICIENT"
+        assert check(10) == "SCHEDULED"
+        assert check(14.99) == "CAMERA_WAITING_FOR_INTERVAL"
+        assert check(15) == "CAMERA_REQUEST_IN_FLIGHT"
+        loop.run_one()
+        assert check(15.1) == "SCHEDULED"
+        assert check(16, event_state="suspected", event_key="fall-1") == "CRITICAL_EVENT_TRANSITION"
+        assert check(16.1, event_state="suspected", event_key="fall-1") == "CAMERA_WAITING_FOR_INTERVAL"
+    finally:
+        loop.close()

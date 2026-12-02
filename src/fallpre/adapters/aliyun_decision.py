@@ -417,7 +417,13 @@ def _choice_answer(value: Any, *, question_id: str) -> ChoiceAnswer:
         option: _strict_probability(probabilities[option], field_path=f"{prefix}.probabilities")
         for option in options
     }
-    if abs(sum(normalized.values()) - 1.0) > PROBABILITY_SUM_TOLERANCE:
+    tolerance = PROBABILITY_SUM_TOLERANCE
+    # The endpoint can return each choice rounded to two decimal places.
+    # Bound the total rounding error by half a unit per choice, preserving
+    # the received values (including 0.99) rather than rescaling confidence.
+    if all(abs(p * 100 - round(p * 100)) <= 1e-9 for p in normalized.values()):
+        tolerance = len(normalized) * .005 + 1e-9
+    if abs(sum(normalized.values()) - 1.0) > tolerance:
         raise _ContractViolation("DISTRIBUTION_SUM_INVALID", f"{prefix}.probabilities")
     confidence = _strict_probability(
         _require_field(value, "confidence", f"{prefix}.confidence"), field_path=f"{prefix}.confidence",

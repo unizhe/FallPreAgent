@@ -1,9 +1,9 @@
 """Current-image fallen detector with an explicitly witnessed detector handoff.
 
-Only the person detector establishes support geometry and descent. A fallen
-track takes over through measured co-motion, or recent independently measured
-descent plus a current low torso/pelvis witness and repeated matching proposals.
-Its boxes never substitute for the person detector's reference or pose joints.
+A fallen track takes over through measured co-motion or independently
+witnessed descent. When the standing head is clipped, measured shoulders and
+hips can establish a separate reference. That route requires the current
+person, pose and matching fallen proposal throughout confirmation.
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import math
 from copy import deepcopy
 from statistics import median
 
-from .webcam_fall_geometry import containing_competitor, deduplicate_parts, pose_geometry
+from .webcam_fall_geometry import contained_fraction, containing_competitor, deduplicate_parts, pose_geometry
 from .webcam_rgb_fall import LiveRgbFall, _box, _overlap
 
 
@@ -21,6 +21,11 @@ class LiveFallHandoff(LiveRgbFall):
     fallen_confidence = .60
     handshake_observations = 3
     handshake_motion_norm = .15
+    # Opt-in experiment knob. The default 0.5 s reproduces the existing rule.
+    # A candidate subclass may increase this only for standing -> seated
+    # reference replacement; initial admission, low support, and rearming stay
+    # on their existing dwell window.
+    seated_reference_switch_dwell_s = .5
 
     def _confirmation_duration(self, t):
         return 1.0
@@ -37,6 +42,10 @@ class LiveFallHandoff(LiveRgbFall):
         self._ambiguity_since = None
         self._person_ambiguity_since = None
         self._measured_descent = None
+        self._standing_torso = None
+        self._torso_motion = []
+        self._torso_handoff = False
+        self._last_torso_support = None
         self._person_history = []
         self._support_history = []
         self._reference_kind = None
@@ -44,6 +53,29 @@ class LiveFallHandoff(LiveRgbFall):
         self._low_motion = []
         self._low_pairs = []
         self._recovery_progress = None
+
+    def _torso_descent(self, person, geometry, pose_epoch, t):
+        reference = self._standing_torso
+        if (reference is None or geometry is None or person is None or pose_epoch != reference['epoch']
+                or person['confidence'] < self.admission_confidence
+                or (not self._torso_handoff and t - reference['t'] > 2.5)):
+            self._torso_motion.clear()
+            return None
+        box = person['box']
+        shoulder_drop = (geometry['shoulder'][1] - reference['shoulder_y']) / reference['length']
+        hip_drop = (geometry['hip'][1] - reference['hip_y']) / reference['length']
+        self._torso_motion = [(at, y) for at, y in self._torso_motion
+                              if at >= reference['t'] and t - at <= self.config.max_gap_s]
+        descending = any(.2 <= y <= shoulder_drop - .15 for _, y in self._torso_motion)
+        if hip_drop >= .1:
+            self._torso_motion.append((t, shoulder_drop))
+        if (not (descending or self._torso_handoff) or shoulder_drop < 1.0 or hip_drop < .45 or geometry['tilt'] < 45
+                or box[2] - box[0] < box[3] - box[1]):
+            return None
+        return dict(t_s=t, reference_at_s=reference['t'], pose_epoch=pose_epoch,
+                    shoulder_drop_torso=shoulder_drop, hip_drop_torso=hip_drop,
+                    torso_tilt_deg=geometry['tilt'], source='observed_shoulders_and_hips',
+                    geometry_evidence='standing_torso_descent_then_associated_lying')
 
     def _continuing_recovery(self, person, pose_person, pose_epoch, geometry, t, width, height):
         """Brief ongoing rising motion is not a stable recovery or a new fall.
@@ -115,7 +147,8 @@ class LiveFallHandoff(LiveRgbFall):
                                      descent_witness=deepcopy(self._descent),
                                      geometry_space='person_detector_then_verified_fallen_track')
         result['diagnostics'].update(self._step_diagnostics)
-        result['diagnostics'].update(reference_kind=self._reference_kind,
+        result['diagnostics'].update(standing_torso_reference=deepcopy(self._standing_torso),
+                                     reference_kind=self._reference_kind,
                                      measured_descent=deepcopy(self._measured_descent),
                                      person_ambiguity_retained=self._person_ambiguity_since is not None)
         fall = result['fall']
@@ -163,6 +196,7 @@ class LiveFallHandoff(LiveRgbFall):
             if reset:
                 self._reset(code, t)
             self._previous_qualifying = False
+            self._torso_motion.clear()
             self._pending = []
             self._pending_pose_epoch = None
             self._support_history = []
@@ -207,6 +241,14 @@ class LiveFallHandoff(LiveRgbFall):
             self._person_ambiguity_since = None
         top_clipped_support = False
         geometry_box_valid = True
+        geometry = pose_geometry(pose_person, person['box'], width, height) if person else None
+        if (self._torso_handoff and t - self._last_torso_support > self.config.max_gap_s
+                and not any(e['target_epoch'] == self._epoch for e in self.confirmed_events)):
+            self._reset('torso_evidence_gap', t)
+        if self._torso_handoff and pose_epoch is not None and pose_epoch != self._reference_pose_epoch:
+            return missing('person_identity_discontinuity', '姿态目标已改变，重新建立本地证据', True)
+        if self._torso_handoff and person is None:
+            return missing('no_current_observation', '等待同一人体重新出现')
         if person:
             b = person['box']
             geometry_box_valid = b[0] > 2 and b[1] > 2 and b[2] < width-2 and b[3] <= height
@@ -218,20 +260,19 @@ class LiveFallHandoff(LiveRgbFall):
                 and self._support_history[-1]['kind'] == 'standing'))
             top_clipped_support = bool(0 <= b[1] <= 2 and b[0] > 2 and b[2] < width-2
                 and b[3] < height-2 and person['confidence'] >= self.admission_confidence
-                and same_support_epoch and recent_person_anchor
-                and self._continuous(recent_person_anchor, b)
-                and pose_geometry(pose_person, b, width, height)
+                and pose_epoch is not None and (same_support_epoch or not self._handoff and self._reference_pose_epoch is None)
+                and (recent_person_anchor is None or self._continuous(recent_person_anchor, b))
+                and geometry
                 and self._pose_upright(pose_person, b, width, height))
             if not geometry_box_valid and not top_clipped_support:
                 return missing('unreliable_clipped_box', '人体顶部或侧边出画，停止几何判断')
-            if self._person_anchor is not None and not self._handoff and not self._continuous(self._person_anchor, b):
+            if self._person_anchor is not None and (not self._handoff or self._torso_handoff) and not self._continuous(self._person_anchor, b):
                 self._reset('person_identity_discontinuity', t)
-            recovery_geometry = pose_geometry(pose_person, b, width, height)
             recovery_continuity = bool(recent_person_anchor and self._continuous(recent_person_anchor, b)
-                and person['confidence'] >= self.admission_confidence and recovery_geometry
-                and (recovery_geometry['seated'] or recovery_geometry['low_support']
+                and person['confidence'] >= self.admission_confidence and geometry
+                and (geometry['seated'] or geometry['low_support']
                      or self._pose_upright(pose_person, b, width, height)))
-            if (self._handoff and self._fall_anchor is not None and _overlap(b, self._fall_anchor) < .3
+            if (self._handoff and not self._torso_handoff and self._fall_anchor is not None and _overlap(b, self._fall_anchor) < .3
                     and not recovery_continuity):
                 return missing('handoff_person_conflict', '重新出现的人体与倒地目标不一致', True)
             self._person_anchor = tuple(b)
@@ -240,8 +281,15 @@ class LiveFallHandoff(LiveRgbFall):
         # Before handoff, proposals must overlap the independently detected
         # person. Afterwards they must continue the witnessed fallen track.
         anchor = person['box'] if person is not None else self._fall_anchor if self._handoff else None
+        torso_descent = self._torso_descent(person, geometry, pose_epoch, t)
+        # A broad fallen proposal may corroborate the visible person only
+        # during a witnessed torso descent. It cannot track furniture alone.
+        def matches_person(box):
+            overlap = _overlap(anchor, box)
+            return overlap >= .5 or (torso_descent is not None and overlap >= .35
+                                     and contained_fraction(anchor, box) >= .9)
         matches = [(i, f) for i, f in falls if anchor is not None and
-                   (_overlap(anchor, f['box']) >= .5 if person else self._continuous(anchor, f['box']))]
+                   (matches_person(f['box']) if person else self._continuous(anchor, f['box']))]
         def ambiguous_fall(code, reason):
             # Retain a reference for at most .30 s only while the independent
             # person detector still observes the same admitted subject. Nothing
@@ -270,13 +318,15 @@ class LiveFallHandoff(LiveRgbFall):
                 self._person_anchor = tuple(person['box']) if person else None
             self._ambiguity_since = None
         strong_fall = fall is not None and fall['confidence'] >= self.fallen_confidence
+        torso_supported = bool(torso_descent and strong_fall)
+        if person and fall and _overlap(person['box'], fall['box']) < .5:
+            strong_fall = False
         if person is None and not (self._handoff and strong_fall):
             return missing('no_current_observation', '没有已关联的当前图像目标；缺失时间不计入确认')
 
         upright = bool(person and person['confidence'] >= self.admission_confidence
                        and person['box'][3] < height - 2
                        and self._pose_upright(pose_person, person['box'], width, height))
-        geometry = pose_geometry(pose_person, person['box'], width, height) if person else None
         low_support = bool(person and geometry and geometry['low_support']
                            and person['confidence'] >= self.admission_confidence)
         support = ('low_support' if low_support else 'standing' if upright else 'seated' if person and geometry and geometry['seated']
@@ -288,6 +338,10 @@ class LiveFallHandoff(LiveRgbFall):
                                   and self._reference is None and not self._handoff)
         self._step_diagnostics.update(initial_support_conflict=admission_conflict)
         self._step_diagnostics.update(support_candidate=support, pose_geometry=geometry)
+        switch_dwell_s = .5
+        if (support == 'seated' and self._reference is not None
+                and self._reference_kind == 'standing' and not self._handoff):
+            switch_dwell_s = max(.5, float(self.seated_reference_switch_dwell_s))
         if support:
             if self._support_history and (self._support_history[-1]['kind'] != support
                     or self._support_history[-1]['epoch'] != pose_epoch
@@ -296,9 +350,12 @@ class LiveFallHandoff(LiveRgbFall):
             b=person['box']
             self._support_history.append(dict(t=t,kind=support,epoch=pose_epoch,box=list(b),geometry=geometry,
                                              geometry_box_valid=geometry_box_valid))
-            while len(self._support_history) > 4 and t-self._support_history[1]['t'] >= .5:
+            while len(self._support_history) > 4 and t-self._support_history[1]['t'] >= switch_dwell_s:
                 self._support_history.pop(0)
-            ready = len(self._support_history) >= 4 and t-self._support_history[0]['t'] >= .5-1e-9
+            ready = len(self._support_history) >= 4 and t-self._support_history[0]['t'] >= switch_dwell_s-1e-9
+            self._step_diagnostics.update(support_history_count=len(self._support_history),
+                support_history_duration_s=(t-self._support_history[0]['t']) if self._support_history else 0.,
+                reference_switch_dwell_s=switch_dwell_s)
             if support in {'seated', 'low_support'} and ready:
                 g=[x['geometry'] for x in self._support_history]
                 scale=max(1.,median(x['length'] for x in g))
@@ -307,12 +364,15 @@ class LiveFallHandoff(LiveRgbFall):
             self._pending = [(x['t'],x['box'][3]-x['box'][1],(x['box'][1]+x['box'][3])/2,x['box'][1]) for x in self._support_history]
             self._pending_pose_epoch = pose_epoch
             geometry_history = [x for x in self._support_history if x['geometry_box_valid']]
-            # Initial admission needs several complete boxes. Once standing is
+            # A full-height reference needs several complete boxes. Once standing is
             # established, a current complete standing box can refresh the
             # reference after top-clipped frames without another admission wait.
-            refresh_standing = bool(support == 'standing' and self._reference_kind == 'standing'
+            refresh_standing = bool(support == 'standing' and self._reference is not None and self._reference_kind == 'standing'
                 and self._reference_pose_epoch == pose_epoch and not self._handoff and geometry_box_valid)
-            if ready and (len(geometry_history) >= 4 or refresh_standing):
+            full_reference = len(geometry_history) >= 4 or refresh_standing
+            torso_reference = (support == 'standing' and pose_epoch is not None
+                               and all(x['geometry'] for x in self._support_history))
+            if ready and (full_reference or torso_reference and (not self._handoff or self._torso_handoff)):
                 pending=[(x['t'],x['box'][3]-x['box'][1],(x['box'][1]+x['box'][3])/2,x['box'][1])
                          for x in geometry_history]
                 previous = next((e for e in reversed(self.confirmed_events) if e['target_epoch']==self._epoch),None)
@@ -329,7 +389,14 @@ class LiveFallHandoff(LiveRgbFall):
                         # lifecycle boundary; do not impose a second wait just
                         # to refresh the new low reference on the next frame.
                         self._support_history = support_history
-                self._reference = dict(height=median(x[1] for x in pending),center_y=median(x[2] for x in pending),top_y=median(x[3] for x in pending),
+                if torso_reference:
+                    self._standing_torso = dict(t=t, epoch=pose_epoch, length=median(g['length'] for g in support_geometry),
+                        shoulder_y=median(g['shoulder'][1] for g in support_geometry),
+                        hip_y=median(g['hip'][1] for g in support_geometry))
+                else:
+                    self._standing_torso = None
+                if full_reference:
+                    self._reference = dict(height=median(x[1] for x in pending),center_y=median(x[2] for x in pending),top_y=median(x[3] for x in pending),
                                        hip_y=geometry['hip'][1] if geometry else None)
                 if low_support:
                     self._reference.update(hip_y=median(g['hip'][1] for g in support_geometry),
@@ -374,17 +441,17 @@ class LiveFallHandoff(LiveRgbFall):
             support_geometry_usable=geometry_box_valid, support_candidate=support, pose_geometry=geometry,
             support_pending_s=(t-self._pending[0][0]) if self._pending else 0.)
         if top_clipped_support:
-            # Refresh presence, never falling duration, descent or detector
+            # Refresh presence, never falling duration, box descent or detector
             # co-motion with a clipped box. Recovery may have closed the old
             # event above; its red status is not carried into this observation.
             self._last_seen = t
             self._previous_qualifying = False
-            return self._finish('unobservable', '当前站立骨架支持恢复；顶部贴边，不测量下降',
+            return self._finish('unobservable', '已观察到站立姿态；头顶贴边，按可见肩髋跟踪',
                                 'top_clipped_recovery', t, start)
 
         # A completed recovery retires the old fallen track before evaluating
         # another proposal. Until then, its identity guard remains in force.
-        if fall and self._fall_anchor is not None and self._fall_seen is not None:
+        if fall and not self._torso_handoff and self._fall_anchor is not None and self._fall_seen is not None:
             if t - self._fall_seen > self.config.max_gap_s + 1e-9 or not self._continuous(self._fall_anchor, fall['box']):
                 if self._handoff:
                     return missing('fallen_identity_discontinuity', '倒地目标不连续，重新建立证据', True)
@@ -407,6 +474,13 @@ class LiveFallHandoff(LiveRgbFall):
             measured = bool(descended and len(recent)>=3 and recent[-1]['t']-recent[0]['t']>=.20
                 and (recent[-1]['box'][1]-recent[0]['box'][1])/h >= .15
                 and sum(recent[j]['box'][1]-recent[j-1]['box'][1] > .02*h for j in range(1,len(recent)))>=2)
+            # A short moving witness drives reminders. The longer diagnostic
+            # witness above remains available for delayed detector handoff.
+            short = [row for row in recent if t - row['t'] <= .35 + 1e-9]
+            self._step_diagnostics['reminder_observation'] = dict(
+                moving_down=bool(measured and len(short) >= 2
+                                 and b[1] - short[0]['box'][1] >= .08 * h),
+                supported=support is not None)
             if measured and self._measured_descent is None:
                 self._measured_descent=dict(t_s=t,target_epoch=self._epoch,source='person_detector',
                     reference_kind=self._reference_kind,center_drop_norm=drop,top_drop_norm=top_drop,height_ratio=ratio,
@@ -419,7 +493,7 @@ class LiveFallHandoff(LiveRgbFall):
             self._pairs = [p for p in self._pairs if t - p['t'] <= 1.0]
             if strong_fall:
                 self._pairs.append(dict(t=t, person_top=person['box'][1], fall_top=fall['box'][1]))
-            if self._reference and self._reference_kind != 'low_support' and len(self._pairs) >= self.handshake_observations and strong_fall and descended:
+            if not self._torso_handoff and self._reference and self._reference_kind != 'low_support' and len(self._pairs) >= self.handshake_observations and strong_fall and descended:
                 first, last = self._pairs[0], self._pairs[-1]
                 h = self._reference['height']
                 pd, fd = (last['person_top'] - first['person_top']) / h, (last['fall_top'] - first['fall_top']) / h
@@ -433,6 +507,8 @@ class LiveFallHandoff(LiveRgbFall):
         low_geometry = bool(geometry and geometry['tilt'] >= 55 and self._reference
             and self._reference.get('hip_y') is not None
             and (geometry['hip'][1]-self._reference['hip_y'])/self._reference['height'] >= .18)
+        if 'reminder_observation' in self._step_diagnostics:
+            self._step_diagnostics['reminder_observation']['posture_abnormal'] = low_geometry
         late_ready = bool(self._reference_kind != 'low_support' and not self._handoff and self._measured_descent and person and strong_fall
             and descended and low_geometry and support is None
             and _overlap(person['box'],fall['box']) >= .60
@@ -445,6 +521,21 @@ class LiveFallHandoff(LiveRgbFall):
                 geometry_evidence='observed_descent_then_current_low_pose_and_fallen')
             self.events.append(dict(kind='handoff',t_s=t,target_epoch=self._epoch,
                                     geometry_evidence='observed_descent_then_current_low_pose_and_fallen'))
+        if (torso_supported and support is None and self._epoch is not None and not self._torso_handoff
+                and (not self._handoff or not strong_fall) and self._reference_kind == 'standing'):
+            entering = not self._handoff
+            self._handoff = self._torso_handoff = True
+            self._descent = dict(torso_descent, target_epoch=self._epoch)
+            if entering:
+                self._candidate_since = t
+                self._low_duration = 0.
+                self._previous_qualifying = False
+                self.events.append(dict(kind='handoff', t_s=t, target_epoch=self._epoch,
+                                        geometry_evidence=self._descent['geometry_evidence']))
+        if self._torso_handoff:
+            strong_fall = torso_supported
+            if torso_supported:
+                self._last_torso_support = t
         if self._reference_kind == 'low_support' and not self._handoff:
             self._low_motion = [x for x in self._low_motion if t-x['t'] <= .75]
             if geometry and pose_epoch == self._reference_pose_epoch:

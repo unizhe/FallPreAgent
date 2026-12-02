@@ -15,26 +15,29 @@ const start = script.indexOf('function clearAgentDisplay()');
 const end = script.indexOf('\nasync function submitAgentFeedback', start);
 const production = requestCode + probabilitiesCode + script.slice(start, end);
 
-test('video waits for the submitted task when another task has already completed', async () => {
-  const start = script.indexOf('async function waitForVideoDecision');
+test('video continues sampling with an unresolved cloud task and records local completion', async () => {
+  const start = script.indexOf('async function videoLoop');
   const end = script.indexOf('\nfunction stop(', start);
-  assert.ok(start >= 0 && end > start);
-  const history = [{task_id: 'earlier-task'}];
-  const waits = [];
+  const targetTimes = [];
+  const nodes = {};
   const context = vm.createContext({
-    active: true, run: 7, agentHistoryCache: history, agentVideoCadenceMs: 250,
-    activeAgentRun: {provider_status: {provider: 'aliyun', decision_timeout_s: 8}},
-    performance: {now: () => 0}, setTimeout: callback => waits.push(callback),
+    active: true, run: 7, session: {agentRunId: 'run-current'}, videoStep: 0.1,
+    diagnosticState: {video_experiment: {candidate_points: []}}, performance: {now: () => targetTimes.length * 100},
+    $: id => nodes[id] ||= {}, fmtTime: String, message: () => {},
+    video: {currentTime: 0}, sessionController: {}, waitVideoEvent: async () => {},
+    newVideoCandidate: index => ({candidate_index:index}), latestVideoSourceTime:null,
+    lastRenderedResult: {inference_ms: 20, action_ms: 3, agent: {task_id: 'pending-task'}},
+    inferFrame: async (_, t) => targetTimes.push(t),
+    number: Number, pollAgentRun: () => new Promise(() => {}),
+    handleFailure: error => { throw error; },
   });
   vm.runInContext(script.slice(start, end), context);
-  const completion = context.waitForVideoDecision(7, {
-    task_id: 'new-task', trace: {temporal_status: 'ready', head_status: 'ready'},
-  });
-  assert.equal(waits.length, 1);
-  history.push({task_id: 'new-task'});
-  waits.shift()();
-  await completion;
-  assert.equal(waits.length, 0);
+  await context.videoLoop(7, 0.21);
+  assert.deepEqual(targetTimes, [0, 0.1, 0.2]);
+  assert.equal(context.session.videoDraining, true);
+  assert.equal(context.diagnosticState.video_timing.local_elapsed_ms, 300);
+  assert.equal(context.diagnosticState.video_timing.total_elapsed_ms, null);
+  assert.equal(context.diagnosticState.video_timing.inference_ms, 69);
 });
 
 function deferred() {
@@ -56,7 +59,9 @@ function harness() {
     },
     activeAgentRun: {run_id: 'run-current'}, agentPollGeneration: 7, agentPollBusy: false,
     agentAfterId: 0, agentHistoryCache: [], agentLatestDecisionId: 'decision-old', agentFeedbackVersion: 0,
-    videoReview: {time: null}, latestAgentView: null, latestAgentError: null,
+    session: null, videoReview: {time: null}, latestAgentView: null, latestAgentError: null,
+    recordPollError() {},
+    recordProjectionPoll() {},
     renderAgentProjection(latest) {
       nodes.get('agent-probability').textContent = `${latest.projection.fall_probability * 100}%`;
       nodes.get('agent-window').textContent = latest.projection.window;
@@ -167,4 +172,27 @@ test('bounded request timeout rejects a hung Agent query', async () => {
   h.context.setTimeout = callback => { callback(); return 1; };
   h.context.clearTimeout = () => {};
   await assert.rejects(h.run("boundedAgentRequest('/latest')"), /2\.2 秒/);
+});
+
+test('video stops only after the terminal result page is cached', async () => {
+  const h = harness();
+  h.context.session = {videoDraining: true, videoStartedAt: 10};
+  h.context.diagnosticState = {video_timing: {}};
+  h.context.performance = {now: () => 70};
+  h.context.renderAgentProjection = () => {};
+  const stops = [];
+  h.context.stop = () => stops.push(h.context.agentHistoryCache.map(row => row.cursor));
+  let page = {items: [{cursor: 1}], next_after_id: 1, unfinished_tasks: 1, has_more: false};
+  h.context.boundedAgentRequest = async () => page;
+  await h.run('pollAgentRun()');
+  assert.equal(stops.length, 0);
+
+  page = {items: [{cursor: 2}], next_after_id: 2, unfinished_tasks: 0, has_more: true};
+  await h.run('pollAgentRun()');
+  assert.equal(stops.length, 0);
+
+  page = {items: [{cursor: 3}], next_after_id: 3, unfinished_tasks: 0, has_more: false};
+  await h.run('pollAgentRun()');
+  assert.deepEqual(stops, [[1, 2, 3]]);
+  assert.equal(h.context.diagnosticState.video_timing.total_elapsed_ms, 60);
 });

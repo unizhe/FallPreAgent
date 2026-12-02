@@ -1414,3 +1414,22 @@ def test_worker_rechecks_deadline_after_provider_before_accepting_success(tmp_pa
     assert loop.store.attempts(receipt["task_id"])[0]["status"] == "unavailable"
     assert loop.latest("acceptance-session", "acceptance")["current_applicable"] is False
     loop.close()
+
+
+@pytest.mark.parametrize("values,accepted", [
+    ({"sufficient": .99, "insufficient": 0., "conflicting": 0.}, True),
+    ({"sufficient": .94, "insufficient": .04, "conflicting": .03}, True),
+    ({"sufficient": .98, "insufficient": 0., "conflicting": 0.}, False),
+    ({"sufficient": .991, "insufficient": 0., "conflicting": 0.}, False),
+])
+def test_two_decimal_choice_rounding_keeps_provider_values(values, accepted):
+    value = _response()
+    value["answers"]["evidence_sufficiency"]["probabilities"] = values
+    body = json.dumps(value).encode()
+    if accepted:
+        _, answers, _, _ = parse_response(body, expected_model="decision-model-preview")
+        assert answers.evidence_sufficiency.probabilities == values
+    else:
+        with pytest.raises(DecisionProviderError) as error:
+            parse_response(body, expected_model="decision-model-preview")
+        assert error.value.diagnostic_code == "DISTRIBUTION_SUM_INVALID"

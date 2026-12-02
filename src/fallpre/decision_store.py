@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from .decision_evidence import canonical_json
+from .decision_freshness import proves_task_superseded
+from .decision_queue_policy import BASELINE_PENDING_QUEUE_POLICY, CANDIDATE_PENDING_QUEUE_POLICY, validate_pending_queue_policy
+from .video_decision_schedule import video_window_schedule
 
 
 class DecisionConflict(ValueError):
@@ -328,7 +331,11 @@ class DecisionStore:
         min_interval_s: float, max_queue: int = 1000, now: float, end_of_stream: bool = False,
         fail_at: str | None = None, force_stale: bool = False,
         task_suppression_reason: str | None = None,
+        video_schedule: bool = False,
+        camera_schedule: bool = False,
+        pending_queue_policy: str = BASELINE_PENDING_QUEUE_POLICY,
     ) -> dict[str, Any]:
+        validate_pending_queue_policy(pending_queue_policy)
         session_id = envelope["session_id"]
         stream_id = envelope["stream_id"]
         source_time = envelope["source_time_s"]
@@ -420,7 +427,36 @@ class DecisionStore:
                 reason = "PROVIDER_OFF"
             else:
                 wf = waiting
-                if wf:
+                if video_schedule or camera_schedule:
+                    if missing_reasons:
+                        reason = "CAMERA_EVIDENCE_INSUFFICIENT" if camera_schedule else "VIDEO_EVIDENCE_INSUFFICIENT"
+                    else:
+                        previous_task = self.db.execute(
+                            "SELECT t.evidence_json,o.envelope_json FROM decision_tasks t "
+                            "JOIN decision_observations o ON o.snapshot_id=t.snapshot_id "
+                            "WHERE t.session_id=? AND t.stream_id=? ORDER BY t.source_time DESC LIMIT 1",
+                            (session_id, stream_id)).fetchone()
+                        previous_evidence = json.loads(previous_task["evidence_json"]) if previous_task else None
+                        previous_perception = (json.loads(previous_task["envelope_json"])["perception"]
+                                               if previous_task else {})
+                        reason = video_window_schedule(
+                            evidence, envelope["perception"].get("local_reminder_level", 0),
+                            previous_evidence, previous_perception.get("local_reminder_level", 0))
+                        critical = reason == "CRITICAL_EVENT_TRANSITION"
+                        if camera_schedule and not critical and previous_evidence:
+                            elapsed = source_time - previous_evidence["source_time_s"]
+                            if reason == "VIDEO_WINDOW_DUPLICATE":
+                                reason = "CAMERA_WINDOW_DUPLICATE"
+                            elif elapsed < min_interval_s - 1e-9:
+                                reason = "CAMERA_WAITING_FOR_INTERVAL"
+                            elif self.db.execute(
+                                "SELECT 1 FROM decision_tasks WHERE session_id=? AND stream_id=? "
+                                "AND status IN ('pending','running') LIMIT 1", (session_id, stream_id),
+                            ).fetchone():
+                                reason = "CAMERA_REQUEST_IN_FLIGHT"
+                            else:
+                                reason = "SCHEDULED"
+                elif wf:
                     parent = wf["parent_decision_id"]
                     same_identity = (evidence["action_epoch"] == wf["action_epoch"]
                                      and evidence["generation"] == wf["generation"]
@@ -453,14 +489,20 @@ class DecisionStore:
                         "AND id<? AND stale=0 ORDER BY source_time DESC,id DESC LIMIT 1",
                         (session_id, stream_id, observation_id)).fetchone()
                     critical = self._is_critical_transition(envelope, previous)
-                    running = self.db.execute(
-                        "SELECT 1 FROM decision_tasks WHERE session_id=? AND stream_id=? AND status='running' LIMIT 1",
-                        (session_id, stream_id)).fetchone()
                     pending = self.db.execute(
                         "SELECT * FROM decision_tasks WHERE session_id=? AND stream_id=? AND status='pending' "
                         "AND parent_decision_id IS NULL AND critical=0 ORDER BY created_at LIMIT 1",
                         (session_id, stream_id)).fetchone()
-                    if pending and not critical and not running:
+                    running = self.db.execute(
+                        "SELECT 1 FROM decision_tasks WHERE session_id=? AND stream_id=? AND status='running' LIMIT 1",
+                        (session_id, stream_id)).fetchone()
+                    # Baseline preserves the pre-experiment rule: replace an
+                    # idle pending regular task, but queue separate arrivals
+                    # while a provider task is running. Candidate also replaces
+                    # the pending regular task during an active request.
+                    may_coalesce = (pending is not None and not critical and
+                                    (pending_queue_policy == CANDIDATE_PENDING_QUEUE_POLICY or not running))
+                    if may_coalesce:
                         task_id = pending["task_id"]
                         try:
                             self.db.execute(
@@ -549,6 +591,11 @@ class DecisionStore:
             prior = json.loads(previous["envelope_json"]).get("perception", {}).get("event", {})
             return any(prior.get(key) != event.get(key) for key in ("state", "event_key", "recovery_status"))
         return event.get("state") in {"suspected", "confirmed"} or event.get("recovery_confirmed") is True
+
+    @staticmethod
+    def _pending_evidence_superseded(task_evidence: dict[str, Any], current_evidence: dict[str, Any]) -> bool:
+        """Compatibility wrapper for the shared conservative cancellation rule."""
+        return proves_task_superseded(task_evidence, current_evidence)
 
     def _finish_child_workflow(self, task: sqlite3.Row, *, state: str, reason: str, now: float) -> None:
         parent_id = task["parent_decision_id"]
@@ -646,7 +693,9 @@ class DecisionStore:
             raise
     def claim_next(self, *, now: float, lease_s: float, provider: str | None = None,
                    model: str | None = None, max_queue: int = 1000,
-                   network_budget_s: float = 3.0) -> dict[str, Any] | None:
+                   network_budget_s: float = 3.0,
+                   pending_queue_policy: str = BASELINE_PENDING_QUEUE_POLICY) -> dict[str, Any] | None:
+        validate_pending_queue_policy(pending_queue_policy)
         self.db.execute("BEGIN IMMEDIATE")
         try:
             expired = list(self.db.execute(
@@ -677,23 +726,79 @@ class DecisionStore:
             # Lease expiry is classified first so an exhausted attempt retains
             # its precise terminal reason even when its workflow deadline also elapsed.
             self._expire_workflows_tx(now)
+            filters = ["t.status='pending'", "t.attempt<t.max_attempts", "t.available_at<=?",
+                       "NOT EXISTS(SELECT 1 FROM decision_tasks r WHERE r.session_id=t.session_id "
+                       "AND r.stream_id=t.stream_id AND r.status='running')"]
+            params: list[Any] = [now]
+            if provider is not None:
+                filters.append("t.provider=?")
+                params.append(provider)
+            if model is not None:
+                filters.append("t.model=?")
+                params.append(model)
+            stale_candidates = self.db.execute(
+                "SELECT * FROM decision_tasks t WHERE " + " AND ".join(filters)
+                + " AND t.parent_decision_id IS NULL ORDER BY t.created_at,t.task_id", params,
+            ).fetchall()
+            for candidate in stale_candidates if pending_queue_policy == CANDIDATE_PENDING_QUEUE_POLICY else ():
+                latest = self.db.execute(
+                    "SELECT evidence_json FROM decision_observations WHERE run_id=? AND session_id=? "
+                    "AND stream_id=? AND stale=0 ORDER BY source_time DESC,id DESC LIMIT 1",
+                    (candidate["run_id"], candidate["session_id"], candidate["stream_id"]),
+                ).fetchone()
+                if latest is None or latest["evidence_json"] is None:
+                    continue
+                if not self._pending_evidence_superseded(
+                    json.loads(candidate["evidence_json"]), json.loads(latest["evidence_json"]),
+                ):
+                    continue
+                reason = "SUPERSEDED_BEFORE_PROVIDER_START"
+                self.db.execute(
+                    "UPDATE decision_tasks SET status='cancelled',reason=?,updated_at=? "
+                    "WHERE task_id=? AND status='pending'",
+                    (reason, now, candidate["task_id"]),
+                )
+                self.db.execute(
+                    "UPDATE decision_observations SET schedule_reason=? WHERE task_id=?",
+                    (reason, candidate["task_id"]),
+                )
+
+            # A stale pending task may have occupied the last bounded-queue
+            # slot. Prune it first, then recalculate capacity in this same
+            # transaction before recovering observations deferred by QUEUE_FULL.
             if provider is not None and model is not None:
                 active = self.db.execute("SELECT count(*) FROM decision_tasks "
                                          "WHERE status IN ('pending','running')").fetchone()[0]
-                capacity = max(0, max_queue - active)
                 deferred = list(self.db.execute(
                     "SELECT * FROM decision_observations WHERE schedule_reason='QUEUE_FULL' "
                     "AND stale=0 AND evidence_json IS NOT NULL AND provider=? AND model=? "
-                    "ORDER BY critical DESC,source_time,id LIMIT ?", (provider, model, capacity)))
+                    "ORDER BY critical DESC,source_time,id", (provider, model)))
                 for item in deferred:
+                    if active >= max_queue:
+                        break
                     if item["parent_decision_id"]:
                         workflow = self.db.execute(
                             "SELECT state,child_decision_id FROM decision_workflows WHERE parent_decision_id=?",
                             (item["parent_decision_id"],)).fetchone()
-                        if not workflow or workflow["state"] != "child_pending" or workflow["child_decision_id"] != item["decision_id"]:
+                        if (not workflow or workflow["state"] != "child_pending"
+                                or workflow["child_decision_id"] != item["decision_id"]):
                             self.db.execute("UPDATE decision_observations SET schedule_reason='REOBSERVATION_WORKFLOW_TERMINATED' "
                                             "WHERE id=?", (item["id"],))
                             continue
+                    latest = self.db.execute(
+                        "SELECT evidence_json FROM decision_observations WHERE run_id=? AND session_id=? "
+                        "AND stream_id=? AND stale=0 ORDER BY source_time DESC,id DESC LIMIT 1",
+                        (item["run_id"], item["session_id"], item["stream_id"]),
+                    ).fetchone()
+                    latest_evidence_json = latest["evidence_json"] if latest else None
+                    if (pending_queue_policy == CANDIDATE_PENDING_QUEUE_POLICY and latest_evidence_json
+                            and self._pending_evidence_superseded(
+                            json.loads(item["evidence_json"]), json.loads(latest_evidence_json))):
+                        self.db.execute(
+                            "UPDATE decision_observations SET schedule_reason='SUPERSEDED_BEFORE_PROVIDER_START' "
+                            "WHERE id=? AND schedule_reason='QUEUE_FULL'", (item["id"],),
+                        )
+                        continue
                     existing = self.db.execute(
                         "SELECT task_id FROM decision_tasks WHERE session_id=? AND stream_id=? "
                         "AND request_digest=? AND provider=? AND model=?",
@@ -717,19 +822,12 @@ class DecisionStore:
                     self.db.execute("UPDATE decision_observations SET task_id=?,schedule_reason='BACKPRESSURE_RECOVERED' "
                                     "WHERE id=?", (task_id, item["id"]))
                     active += 1
-            filters = ["t.status='pending'", "t.attempt<t.max_attempts", "t.available_at<=?",
-                       "NOT EXISTS(SELECT 1 FROM decision_tasks r WHERE r.session_id=t.session_id "
-                       "AND r.stream_id=t.stream_id AND r.status='running')"]
-            params: list[Any] = [now]
-            if provider is not None:
-                filters.append("t.provider=?")
-                params.append(provider)
-            if model is not None:
-                filters.append("t.model=?")
-                params.append(model)
+            order = ("t.critical DESC,t.created_at,t.task_id"
+                     if pending_queue_policy == CANDIDATE_PENDING_QUEUE_POLICY
+                     else "t.created_at,t.task_id")
             row = self.db.execute(
                 "SELECT t.* FROM decision_tasks t WHERE " + " AND ".join(filters)
-                + " ORDER BY t.created_at,t.task_id LIMIT 1", params).fetchone()
+                + f" ORDER BY {order} LIMIT 1", params).fetchone()
             if not row:
                 self.db.commit()
                 return None
@@ -985,6 +1083,13 @@ class DecisionStore:
             "VALUES(?,?,?,?,?,?)",
             (decision_id, task["run_id"], task["session_id"], task["stream_id"], source_time, now),
         )
+
+    def unfinished_run_tasks(self, run_id: str) -> int:
+        return self.db.execute(
+            "SELECT (SELECT count(*) FROM decision_tasks WHERE run_id=? AND status IN ('pending','running')) "
+            "+ (SELECT count(*) FROM decision_observations WHERE run_id=? AND schedule_reason='QUEUE_FULL')",
+            (run_id, run_id),
+        ).fetchone()[0]
 
     def list_results_after(self, *, run_id: str, session_id: str, stream_id: str,
                            after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:

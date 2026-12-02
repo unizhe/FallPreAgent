@@ -212,3 +212,14 @@ def test_explicit_low_pose_without_observed_descent_is_not_called_transition():
     assert geometry["downward_motion_observed"] is False
     assert trace["geometry_field_sources"]["descending"] == "fall_temporal_evidence.geometry.descending"
     assert adaptation.evidence is not None and adaptation.evidence.eligible
+
+
+def test_local_reminder_priority_stays_out_of_provider_evidence():
+    result = live_result()
+    result["fall_reminder"] = {"level": 2}
+
+    envelope, _, adaptation = adapt_result(result)
+
+    assert envelope["perception"]["local_reminder_level"] == 2
+    assert adaptation.evidence is not None and adaptation.evidence.eligible
+    assert "local_reminder_level" not in adaptation.evidence.model_dump()

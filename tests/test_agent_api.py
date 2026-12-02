@@ -45,7 +45,7 @@ class FakeEngine:
         self.delay = delay
         self.streams = set()
 
-    def infer_live(self, image, stream_id, source_time, model_id, source_type, fall_mode):
+    def infer_live(self, image, stream_id, source_time, model_id, source_type, fall_mode, inference_strategy="serial"):
         time.sleep(self.delay)
         self.calls += 1
         self.streams.add(stream_id)
@@ -139,6 +139,56 @@ def test_frame_replay_conflict_and_concurrent_duplicate_only_claim_once(runtime)
     assert option_conflict.value.status == 409
 
 
+def test_agent_runtime_reports_baseline_default_and_explicit_candidate(tmp_path):
+    baseline = AgentRuntime(DecisionConfig(db_path=str(tmp_path / "baseline.sqlite3")),
+                            provider="off", enable_network=False, resource_status={})
+    candidate = AgentRuntime(DecisionConfig(db_path=str(tmp_path / "candidate.sqlite3")),
+                             provider="off", enable_network=False, resource_status={},
+                             pending_queue_policy="candidate")
+    try:
+        assert baseline.public_status()["pending_queue_policy"] == "baseline"
+        assert candidate.public_status()["pending_queue_policy"] == "candidate"
+    finally:
+        baseline.close()
+        candidate.close()
+
+
+def test_runtime_source_type_selects_video_scheduler_vs_ordinary_pending_merge(tmp_path):
+    runtime = AgentRuntime(DecisionConfig(db_path=str(tmp_path / "route.sqlite3")),
+                           provider="off", enable_network=False, resource_status={},
+                           pending_queue_policy="candidate")
+    try:
+        video, _ = runtime.create_run(client_session_id=CLIENT_A, request_id="route-video", source_type="video")
+        camera, _ = runtime.create_run(client_session_id=CLIENT_B, request_id="route-camera", source_type="camera")
+
+        def register(run, source_time, *, sufficient=True):
+            owner = {**run, "client_session_id": CLIENT_A if run["source_type"] == "video" else CLIENT_B}
+            envelope = synthetic_envelope(session_id=run["session_id"], stream_id=run["stream_id"],
+                                          source_time_s=source_time, suffix=f"route-{run['source_type']}-{source_time}",
+                                          sufficient=sufficient)
+            return runtime.register_envelope(owner, envelope)
+
+        video_first = register(video, 10.0)
+        video_next = register(video, 12.5)
+        camera_first = register(camera, 10.0)
+        camera_next = register(camera, 12.5)
+
+        assert video_first["schedule_reason"] == "SCHEDULED"
+        assert video_next["schedule_reason"] == "SCHEDULED"
+        assert video_next["task_id"] != video_first["task_id"]
+        assert camera_first["schedule_reason"] == "SCHEDULED"
+        assert camera_next["schedule_reason"] == "COALESCED_TO_LATEST_PENDING_WINDOW"
+        assert camera_next["task_id"] == camera_first["task_id"]
+        assert camera_first["evidence_eligible"] is True
+        assert camera_first["evidence_reasons"] == []
+        incomplete = register(camera, 15.0, sufficient=False)
+        assert incomplete["task_id"]
+        assert incomplete["evidence_eligible"] is False
+        assert "EVENT_NOT_DECIDABLE" in incomplete["evidence_reasons"]
+    finally:
+        runtime.close()
+
+
 def test_restart_stops_visual_run_and_keeps_http_budget(tmp_path):
     database = str(tmp_path / "agent.sqlite3")
     first_runtime = AgentRuntime(DecisionConfig(db_path=database), provider="off", enable_network=False,
@@ -185,6 +235,7 @@ def test_restart_reconciles_registered_pending_task_before_worker_can_claim(tmp_
     envelope = synthetic_envelope(session_id=run["session_id"], stream_id=run["stream_id"],
                                   source_time_s=2.5, suffix="registered-pending-restart")
     receipt = first.register_envelope(row, envelope)
+    assert first.decisions_after(run["run_id"], CLIENT_A, after_id=0, limit=50)["unfinished_tasks"] == 1
     assert receipt["status"] == "pending"
     with sqlite3.connect(database) as db:
         task_id = db.execute("SELECT task_id FROM decision_tasks WHERE run_id=?", (run["run_id"],)).fetchone()[0]
@@ -356,6 +407,17 @@ def _dispatch(handler, method, path, body=None, headers=None):
     return replies[-1]
 
 
+def test_camera_acceptance_page_and_script_use_local_static_routes():
+    port = 18780
+    handler = service.make_handler(FakeEngine(), port, "test-session-token")
+    base = _dispatch(handler, "do_GET", "/", headers=_headers(port))
+    acceptance = _dispatch(handler, "do_GET", "/?cameraAcceptance=1", headers=_headers(port))
+    script = _dispatch(handler, "do_GET", "/camera-acceptance.js", headers=_headers(port))
+    assert base[0] == 200 and acceptance == base
+    assert script == (200, (ROOT / "assets/webcam/camera-acceptance.js").read_text())
+    assert _dispatch(handler, "do_GET", "/camera-acceptance.js", headers={"Host": "example.org"})[0] == 403
+
+
 def test_http_api_auth_cross_run_frame_dedupe_and_run_header_compatibility(tmp_path):
     runtime = AgentRuntime(DecisionConfig(db_path=str(tmp_path / "http.sqlite3")), provider="off",
                            enable_network=False, resource_status={"fall_head": {"status": "ready"}})
@@ -497,3 +559,14 @@ def test_restart_recovers_pending_registration_as_stale_history(tmp_path, monkey
         assert restarted.runs.http_budget() == {"maximum": 6, "used": 0}
     finally:
         restarted.close()
+
+def test_off_video_has_no_cloud_work_to_drain(runtime):
+    run, _ = create_run(runtime)
+    row = runtime.runs.get_run(run["run_id"], CLIENT_A)
+    envelope = synthetic_envelope(session_id=run["session_id"], stream_id=run["stream_id"],
+                                  source_time_s=2.5, suffix="off-video-drain")
+    runtime.register_envelope(row, envelope)
+
+    page = runtime.decisions_after(run["run_id"], CLIENT_A, after_id=0, limit=50)
+    assert page["unfinished_tasks"] == 0
+    assert page["items"] == []

@@ -9,6 +9,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const Recording = require('../assets/webcam/recording.js');
+const replacedGapCases = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'fixtures/safari_1x_replaced_gap_cases.json'), 'utf8'));
 
 const html = fs.readFileSync(path.resolve(__dirname, '../assets/webcam/index.html'), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
@@ -95,6 +96,7 @@ function harness({record = true, fastTimeout = false, deferCapture = false, sour
     setTimeout: (callback, ms) => setTimeout(callback, fastTimeout && ms === 5000 ? 15 : ms),
     clearTimeout, setInterval, clearInterval, queueMicrotask,
     MediaRecorder: function MediaRecorder() {}, FallpreRecording: Recording,
+    FallpreCameraAcceptance: require('../assets/webcam/camera-acceptance.js'),
     Option: function Option(text, value, defaultSelected = false, selected = false) {
       return {isOption: true, textContent: text, value, defaultSelected, selected};
     },
@@ -140,6 +142,184 @@ test('full production script parses and its static DOM references exist', () => 
   const references = [...script.matchAll(/\$\('([^']+)'\)/g)].map(match => match[1]);
   assert(references.every(id => ids.includes(id)));
   assert.match(html, /<script src="\/recording\.js"><\/script>/);
+});
+
+test('Safari 1x keeps serial A as the default and exposes completed-decode-slot only as an opt-in', () => {
+  const selector = html.match(/<select id="video-capture-schedule">([\s\S]*?)<\/select>/)?.[1] || '';
+  assert.match(selector, /^<option value="serial_capture">/);
+  assert.match(selector, /<option value="overlap_latest">/);
+  assert.equal((selector.match(/<option\b/g) || []).length, 2);
+});
+
+test('1x video sampling records missed slots and keeps only the newest due candidate', () => {
+  const h = harness({record: false});
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run('takeDueVideoCandidates(1,.35,10,false)'))),
+    {next_index: 4, skipped: [1, 2], selected: 3});
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run('takeDueVideoCandidates(4,.65,10,true)'))),
+    {next_index: 7, skipped: [4, 5, 6], selected: null});
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run('takeDueVideoCandidates(7,.69,10,false)'))),
+    {next_index: 7, skipped: [], selected: null});
+});
+
+test('recorded 1x gaps deterministically reproduce the old replace-while-preparing starvation', () => {
+  function replayLegacyReplacement(caseData) {
+    const rows = caseData.candidates;
+    const baseIndex = rows[0].candidate_index;
+    const events = [];
+    for (const row of rows.slice(1)) {
+      events.push({at: row.arrival_ms, kind: 'arrival', index: row.candidate_index});
+      if (row.decode_started_ms !== null) events.push({at: row.decode_started_ms, kind: 'decode_start', index: row.candidate_index});
+      if (row.prepared_ms !== null) events.push({at: row.prepared_ms, kind: 'decode_done', index: row.candidate_index});
+    }
+    events.push({at: caseData.initial_registration_ms, kind: 'inference_done', index: baseIndex});
+    const priority = {arrival: 0, decode_done: 1, decode_start: 2, inference_done: 3};
+    events.sort((a, b) => a.at - b.at || priority[a.kind] - priority[b.kind]);
+    let slot = null, decoding = null, ready = false, inferenceBusy = true;
+    const dropped = [], dispatched = [];
+    const tryDispatch = () => {
+      if (ready && !inferenceBusy && slot !== null) { dispatched.push(slot); slot = null; ready = false; }
+    };
+    for (const event of events) {
+      if (event.kind === 'arrival') {
+        // The old code replaced the slot's identity even while its decoder or
+        // prepared frame was waiting for the previous inference.
+        slot = event.index; ready = false;
+      } else if (event.kind === 'decode_start') decoding = event.index;
+      else if (event.kind === 'decode_done') {
+        if (decoding !== event.index) throw new Error('fixture decode completion has no matching start');
+        if (event.index !== slot) dropped.push(event.index);
+        else { ready = true; tryDispatch(); }
+        decoding = null;
+      } else { inferenceBusy = false; tryDispatch(); }
+    }
+    return {baseIndex, dropped, dispatched};
+  }
+  for (const caseData of replacedGapCases) {
+    const legacy = replayLegacyReplacement(caseData);
+    assert.equal((caseData.candidate_range[1] - caseData.candidate_range[0]) / 10, caseData.gap_s);
+    assert.equal(legacy.baseIndex, caseData.candidate_range[0]);
+    assert.deepEqual(legacy.dispatched, [caseData.legacy_expected_dispatch_index], caseData.source_diagnostic);
+    assert(legacy.dropped.length >= 10, `${caseData.source_diagnostic} should show repeated in-flight decode replacement`);
+    assert.equal(caseData.legacy_replaced_count, caseData.candidate_range[1] - caseData.candidate_range[0] - 1);
+    assert(caseData.candidates.some(row => row.prepare_ms > 0), 'fixture retains measured prepare durations');
+  }
+});
+
+test('1x overlap never replaces a decode in progress and dispatches its ready frame as soon as inference frees', async () => {
+  for (const caseData of replacedGapCases) {
+    const h = harness({record: false}), jobs = [];
+    const [baseIndex, lastIndex] = caseData.candidate_range;
+    const first = caseData.candidates[1];
+    const priorInference = deferred();
+    h.context.captureJobs = jobs;
+    h.context.preparePacedVideoCandidate = (id, candidate) => {
+      candidate.status = 'preparing';candidate.decode_started_performance_ms = h.context.performance.now();
+      const pending = deferred();jobs.push({id,candidate,pending});return pending.promise;
+    };
+    h.context.dispatchedOverlapFrame = null;
+    h.context.inferFrame = (id, t, candidate, prepared) => {
+      h.context.dispatchedOverlapFrame = {id,t,candidate,prepared};return Promise.resolve(true);
+    };
+    h.run(`
+      session.sourceType='video';session.videoReplayMode='realtime_1x';session.captureSchedule='overlap_latest';
+      active=true;run=1;lastSource=${baseIndex / 10 - 0.05};inFlight={promise:new Promise(()=>{})};
+      diagnosticState.video_experiment={capture_schedule:'overlap_latest',max_pending_capture_slots:1,
+        candidate_points:[],replaced_candidate_count:0,slot_busy_skip_count:0,
+        superseded_before_capture_count:0,dispatch_order:[]};
+    `);
+    h.setClock(first.arrival_ms);
+    h.run(`globalThis.retainedCandidate=newVideoCandidate(${first.candidate_index},${first.candidate_index / 10},${first.candidate_index / 10});queueOverlapCandidate(1,retainedCandidate)`);
+    await flush();
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].candidate.candidate_index, first.candidate_index);
+
+    const prepDone = first.prepared_ms;
+    let prepResolved = false;
+    for (const row of caseData.candidates.slice(2)) {
+      if (row.arrival_ms > caseData.initial_registration_ms) break;
+      if (!prepResolved && row.arrival_ms > prepDone) {
+        h.setClock(prepDone);
+        first.prepared_performance_ms = prepDone;
+        jobs[0].pending.resolve({source_time_s:first.candidate_index / 10,blob:new Blob(['ready']),timing:{source_time_s:first.candidate_index / 10},videoDiagnostic:null});
+        await flush();await flush();prepResolved = true;
+      }
+      h.setClock(row.arrival_ms);
+      h.run(`globalThis.skippedCandidate=newVideoCandidate(${row.candidate_index},${row.candidate_index / 10},${row.candidate_index / 10});queueOverlapCandidate(1,skippedCandidate)`);
+      assert.equal(h.context.skippedCandidate.status, 'skipped');
+      assert.equal(h.context.skippedCandidate.skip_reason, 'capture_slot_occupied');
+      assert.equal(h.run('overlapCaptureSlot.candidate.candidate_index'), first.candidate_index);
+    }
+
+    if (!prepResolved) {
+      h.setClock(prepDone);
+      first.prepared_performance_ms = prepDone;
+      jobs[0].pending.resolve({source_time_s:first.candidate_index / 10,blob:new Blob(['ready']),timing:{source_time_s:first.candidate_index / 10},videoDiagnostic:null});
+      await flush();await flush();
+    }
+    assert.equal(h.run('overlapCaptureSlot.candidate.candidate_index'), first.candidate_index);
+    assert.equal(h.run('overlapCaptureSlot.prepared.source_time_s'), first.candidate_index / 10);
+    assert.equal(h.context.dispatchedOverlapFrame, null, 'ready frame waits without replacement while prior inference runs');
+    h.setClock(caseData.initial_registration_ms);
+    h.run('inFlight=null;dispatchPreparedOverlapCandidate(1)');
+    assert.equal(h.context.dispatchedOverlapFrame.candidate.candidate_index, first.candidate_index);
+    assert.equal(h.context.dispatchedOverlapFrame.t, first.candidate_index / 10);
+    assert.equal(h.run('overlapCaptureSlot'), null);
+    assert(h.run('diagnosticState.video_experiment.slot_busy_skip_count') >= 1);
+    assert(lastIndex > first.candidate_index);
+    assert.equal(h.run('diagnosticState.video_experiment.replaced_candidate_count'), 0);
+    void priorInference;
+  }
+});
+
+test('1x overlap releases failed preparation slots and ignores preparation after stop or session switch', async () => {
+  {
+    const h = harness({record: false});
+    h.context.preparePacedVideoCandidate = (id, candidate) => {
+      candidate.status = 'preparing';return Promise.reject(new Error('fixture decode failure'));
+    };
+    h.run(`session.sourceType='video';session.captureSchedule='overlap_latest';active=true;run=4;
+      diagnosticState.video_experiment={candidate_points:[],slot_busy_skip_count:0};globalThis.failRow=newVideoCandidate(1,.1,.1);queueOverlapCandidate(4,failRow);
+      handleFailure=(error,id)=>{globalThis.handledFailure=error.message};`);
+    await flush();await flush();
+    assert.equal(h.context.failRow.status, 'failed');
+    assert.equal(h.run('overlapCaptureSlot'), null);
+    assert.equal(h.run('handledFailure'), 'fixture decode failure');
+  }
+  {
+    const h = harness({record: false}), pending = deferred();
+    h.context.preparePacedVideoCandidate = (id, candidate) => {candidate.status='preparing';return pending.promise};
+    h.context.dispatchedOverlapFrame = null;
+    h.context.inferFrame = (...args) => {h.context.dispatchedOverlapFrame=args;return Promise.resolve(true)};
+    h.run(`session={streamId:null,agentRunId:null,sourceType:'video',captureSchedule:'overlap_latest'};
+      sessionController=new AbortController();active=true;run=7;diagnosticState.video_experiment={candidate_points:[]};
+      globalThis.stopRow=newVideoCandidate(1,.1,.1);queueOverlapCandidate(7,stopRow);`);
+    await flush();
+    await h.run("cleanupSession('done','stopped')");
+    assert.equal(h.context.stopRow.status, 'cancelled');
+    pending.resolve({source_time_s:.1,blob:new Blob(['late']),timing:{},videoDiagnostic:null});
+    await flush();await flush();
+    assert.equal(h.context.dispatchedOverlapFrame, null);
+    assert.equal(h.run('overlapCaptureSlot'), null);
+  }
+});
+
+test('1x overlap EOF drain dispatches the last ready frame and waits for its inference', async () => {
+  const h = harness({record: false}), pending = deferred();
+  h.context.inferFrame = (id, t, candidate, prepared) => {
+    const item = {promise:null};item.promise=pending.promise.finally(()=>{if(h.context.inFlight===item)h.context.inFlight=null});
+    h.context.inFlight=item;h.context.drainedFrame={id,t,candidate,prepared};return item.promise;
+  };
+  h.run(`session={sourceType:'video',captureSchedule:'overlap_latest'};active=true;run=3;lastSource=.05;
+    diagnosticState.video_experiment={candidate_points:[],dispatch_order:[]};
+    globalThis.eofCandidate=newVideoCandidate(1,.1,.1);eofCandidate.status='waiting_inference';
+    eofCandidate.prepared_performance_ms=performance.now();overlapCaptureSlot={candidate:eofCandidate,
+      prepared:{source_time_s:.1,blob:new Blob(['last']),timing:{},videoDiagnostic:null},preparing:false,preparationPromise:null};`);
+  const draining=h.run('drainOverlapCapturePipeline(3)');
+  await flush();
+  assert.equal(h.run('drainedFrame.candidate.candidate_index'), 1);
+  assert.equal(h.run('overlapCaptureSlot'), null);
+  pending.resolve(true);await draining;
+  assert.equal(h.run('inFlight'), null);
 });
 
 test('scrubbing reuses saved frames and window probabilities while inference time keeps advancing', () => {
@@ -548,7 +728,7 @@ test('independent axes display together and export scalar evidence without repla
   assert.equal(h.nodes.get('action').textContent,'未知');
   assert.match(h.nodes.get('fall-state').textContent,/无法判断/);
   const report=h.run('buildDiagnosticReport()'),b=report.samples[0].behavior;
-  assert.equal(report.version,5);
+  assert.equal(report.version,9);
   assert.equal(b.locomotion.label,'walking');assert.equal(b.turning.label,'turning');
   assert.equal(b.metrics.foot_motion,.19);assert.equal(b.metrics.points,undefined);assert.equal(b.metrics.invalid,undefined);
   assert.equal(b.quality.camera_stable,true);assert.equal(b.quality.keypoints,undefined);
@@ -1068,3 +1248,24 @@ test('diagnostic export retains split semantic scalars without image coordinates
  assert.equal(sample.decision_context.box,undefined);assert.equal(sample.decision_context.keypoints,undefined);
  assert.equal(sample.fall.state,'unobservable');
 });
+
+ test('camera acceptance retains full agent evidence and freezes the stop boundary before drain', async () => {
+ const h=harness({record:false});
+ h.run("session.cameraAcceptance=true;session.agentEnabled=true;resetResults();diagnosticState.camera_acceptance.started=cameraAcceptanceClock();");
+ h.setClock(2000);
+ h.run("markCameraAcceptance('normal_start','正常活动开始')");
+ const pending=h.submit(11.5);await flush();
+ h.setClock(2200);
+ h.respond({...result(),agent:{run_id:'run-test',snapshot_id:'snapshot-test',evidence_eligible:false,evidence_reasons:['quality'],trace:{source_window:{start_s:10,end_s:11.5},fall_target_epoch:'target-1'}}});await pending;
+ h.setClock(3000);h.run("markCameraAcceptance('normal_end','正常活动结束');finishCameraAcceptance('user')");
+ h.setClock(4000);h.run("finishCameraAcceptance('cleanup')");
+ const report=h.run('buildDiagnosticReport()');
+ assert.equal(report.camera_acceptance.ended.performance_ms,3000);
+ assert.equal(report.camera_acceptance.summary.minutes[0].registered_observations,1);
+ assert.equal(report.samples[0].agent.snapshot_id,'snapshot-test');
+ assert.equal(report.samples[0].agent.evidence_eligible,false);
+ assert.equal(report.samples[0].agent.identity.fall_target_epoch,'target-1');
+ assert.equal(report.sample_retention.limit,null);
+ assert.equal(report.requests.length,1);
+ assert.equal(report.camera_acceptance.markers.length,2);
+ });

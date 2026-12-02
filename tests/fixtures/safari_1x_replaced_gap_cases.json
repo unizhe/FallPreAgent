@@ -1,0 +1,523 @@
+[
+  {
+    "source_diagnostic": "normal-B-1.json",
+    "source_interval_s": [
+      2.0,
+      3.5
+    ],
+    "candidate_range": [
+      20,
+      35
+    ],
+    "gap_s": 1.5,
+    "initial_registration_ms": 234.0,
+    "legacy_expected_dispatch_index": 35,
+    "legacy_replaced_count": 14,
+    "candidates": [
+      {
+        "candidate_index": 20,
+        "arrival_ms": 0,
+        "decode_started_ms": 0,
+        "decode_completed_ms": 87,
+        "prepared_ms": 95,
+        "prepare_ms": 87,
+        "status": "registered",
+        "skip_reason": null
+      },
+      {
+        "candidate_index": 21,
+        "arrival_ms": 100,
+        "decode_started_ms": 100,
+        "decode_completed_ms": 204,
+        "prepared_ms": 212,
+        "prepare_ms": 104,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 22,
+        "arrival_ms": 187,
+        "decode_started_ms": 212,
+        "decode_completed_ms": 307,
+        "prepared_ms": 314,
+        "prepare_ms": 95,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 23,
+        "arrival_ms": 295,
+        "decode_started_ms": 314,
+        "decode_completed_ms": 413,
+        "prepared_ms": 421.0,
+        "prepare_ms": 99,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 24,
+        "arrival_ms": 398,
+        "decode_started_ms": 421.0,
+        "decode_completed_ms": 523,
+        "prepared_ms": 529,
+        "prepare_ms": 102.0,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 25,
+        "arrival_ms": 504,
+        "decode_started_ms": 529,
+        "decode_completed_ms": 638,
+        "prepared_ms": 645,
+        "prepare_ms": 109,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 26,
+        "arrival_ms": 591,
+        "decode_started_ms": 645,
+        "decode_completed_ms": 761,
+        "prepared_ms": 769,
+        "prepare_ms": 116,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 27,
+        "arrival_ms": 695,
+        "decode_started_ms": 769,
+        "decode_completed_ms": 889,
+        "prepared_ms": 896,
+        "prepare_ms": 120,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 28,
+        "arrival_ms": 798,
+        "decode_started_ms": 896,
+        "decode_completed_ms": 1018,
+        "prepared_ms": 1025,
+        "prepare_ms": 122,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 29,
+        "arrival_ms": 901,
+        "decode_started_ms": null,
+        "decode_completed_ms": null,
+        "prepared_ms": null,
+        "prepare_ms": null,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 30,
+        "arrival_ms": 999,
+        "decode_started_ms": 1025,
+        "decode_completed_ms": 1156,
+        "prepared_ms": 1163,
+        "prepare_ms": 131,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 31,
+        "arrival_ms": 1087,
+        "decode_started_ms": 1163,
+        "decode_completed_ms": 1300,
+        "prepared_ms": 1308,
+        "prepare_ms": 137,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 32,
+        "arrival_ms": 1191,
+        "decode_started_ms": null,
+        "decode_completed_ms": null,
+        "prepared_ms": null,
+        "prepare_ms": null,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 33,
+        "arrival_ms": 1294,
+        "decode_started_ms": 1308,
+        "decode_completed_ms": 1498.0,
+        "prepared_ms": 1505,
+        "prepare_ms": 190.0,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 34,
+        "arrival_ms": 1397.0,
+        "decode_started_ms": 1505,
+        "decode_completed_ms": 1509,
+        "prepared_ms": 1516,
+        "prepare_ms": 4,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 35,
+        "arrival_ms": 1505,
+        "decode_started_ms": 1516,
+        "decode_completed_ms": 1524,
+        "prepared_ms": 1531,
+        "prepare_ms": 8,
+        "status": "registered",
+        "skip_reason": null
+      }
+    ]
+  },
+  {
+    "source_diagnostic": "normal-B-2.json",
+    "source_interval_s": [
+      5.4,
+      6.9
+    ],
+    "candidate_range": [
+      54,
+      69
+    ],
+    "gap_s": 1.5,
+    "initial_registration_ms": 256,
+    "legacy_expected_dispatch_index": 69,
+    "legacy_replaced_count": 14,
+    "candidates": [
+      {
+        "candidate_index": 54,
+        "arrival_ms": 0,
+        "decode_started_ms": 0,
+        "decode_completed_ms": 94,
+        "prepared_ms": 102,
+        "prepare_ms": 94,
+        "status": "registered",
+        "skip_reason": null
+      },
+      {
+        "candidate_index": 55,
+        "arrival_ms": 103,
+        "decode_started_ms": 103,
+        "decode_completed_ms": 203,
+        "prepared_ms": 211,
+        "prepare_ms": 100,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 56,
+        "arrival_ms": 211,
+        "decode_started_ms": 211,
+        "decode_completed_ms": 310,
+        "prepared_ms": 316.0,
+        "prepare_ms": 99,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 57,
+        "arrival_ms": 293,
+        "decode_started_ms": 316.0,
+        "decode_completed_ms": 412,
+        "prepared_ms": 418,
+        "prepare_ms": 96.0,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 58,
+        "arrival_ms": 399,
+        "decode_started_ms": 418,
+        "decode_completed_ms": 519,
+        "prepared_ms": 527,
+        "prepare_ms": 101,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 59,
+        "arrival_ms": 501,
+        "decode_started_ms": 527,
+        "decode_completed_ms": 628,
+        "prepared_ms": 634,
+        "prepare_ms": 101,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 60,
+        "arrival_ms": 609,
+        "decode_started_ms": 634,
+        "decode_completed_ms": 738,
+        "prepared_ms": 744.0,
+        "prepare_ms": 104,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 61,
+        "arrival_ms": 697,
+        "decode_started_ms": 744.0,
+        "decode_completed_ms": 854,
+        "prepared_ms": 861,
+        "prepare_ms": 110.0,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 62,
+        "arrival_ms": 799,
+        "decode_started_ms": 861,
+        "decode_completed_ms": 974,
+        "prepared_ms": 980.0,
+        "prepare_ms": 113,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 63,
+        "arrival_ms": 901,
+        "decode_started_ms": 980.0,
+        "decode_completed_ms": 1095.0,
+        "prepared_ms": 1105.0,
+        "prepare_ms": 115,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 64,
+        "arrival_ms": 1005,
+        "decode_started_ms": 1105.0,
+        "decode_completed_ms": 1228,
+        "prepared_ms": 1235,
+        "prepare_ms": 123.0,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 65,
+        "arrival_ms": 1106,
+        "decode_started_ms": null,
+        "decode_completed_ms": null,
+        "prepared_ms": null,
+        "prepare_ms": null,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 66,
+        "arrival_ms": 1192,
+        "decode_started_ms": 1235,
+        "decode_completed_ms": 1360,
+        "prepared_ms": 1366,
+        "prepare_ms": 125,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 67,
+        "arrival_ms": 1297.0,
+        "decode_started_ms": 1366,
+        "decode_completed_ms": 1500,
+        "prepared_ms": 1510,
+        "prepare_ms": 134,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 68,
+        "arrival_ms": 1400,
+        "decode_started_ms": 1510,
+        "decode_completed_ms": 1516,
+        "prepared_ms": 1523.0,
+        "prepare_ms": 6,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 69,
+        "arrival_ms": 1510,
+        "decode_started_ms": 1523.0,
+        "decode_completed_ms": 1532,
+        "prepared_ms": 1538,
+        "prepare_ms": 9.0,
+        "status": "registered",
+        "skip_reason": null
+      }
+    ]
+  },
+  {
+    "source_diagnostic": "normal-B-3.json",
+    "source_interval_s": [
+      32.4,
+      33.8
+    ],
+    "candidate_range": [
+      324,
+      338
+    ],
+    "gap_s": 1.4,
+    "initial_registration_ms": 222,
+    "legacy_expected_dispatch_index": 338,
+    "legacy_replaced_count": 13,
+    "candidates": [
+      {
+        "candidate_index": 324,
+        "arrival_ms": 0,
+        "decode_started_ms": 1,
+        "decode_completed_ms": 73,
+        "prepared_ms": 80,
+        "prepare_ms": 72,
+        "status": "registered",
+        "skip_reason": null
+      },
+      {
+        "candidate_index": 325,
+        "arrival_ms": 86,
+        "decode_started_ms": 86,
+        "decode_completed_ms": 170,
+        "prepared_ms": 189,
+        "prepare_ms": 84,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 326,
+        "arrival_ms": 188,
+        "decode_started_ms": 189,
+        "decode_completed_ms": 278,
+        "prepared_ms": 294,
+        "prepare_ms": 89,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 327,
+        "arrival_ms": 293,
+        "decode_started_ms": 294,
+        "decode_completed_ms": 374,
+        "prepared_ms": 391,
+        "prepare_ms": 80,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 328,
+        "arrival_ms": 390,
+        "decode_started_ms": 391,
+        "decode_completed_ms": 473,
+        "prepared_ms": 489,
+        "prepare_ms": 82,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 329,
+        "arrival_ms": 488.0,
+        "decode_started_ms": 489,
+        "decode_completed_ms": 573,
+        "prepared_ms": 590,
+        "prepare_ms": 84,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 330,
+        "arrival_ms": 589,
+        "decode_started_ms": 590,
+        "decode_completed_ms": 677,
+        "prepared_ms": 696,
+        "prepare_ms": 87,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 331,
+        "arrival_ms": 695,
+        "decode_started_ms": 696,
+        "decode_completed_ms": 785,
+        "prepared_ms": 804,
+        "prepare_ms": 89,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 332,
+        "arrival_ms": 803,
+        "decode_started_ms": 804,
+        "decode_completed_ms": 896,
+        "prepared_ms": 914,
+        "prepare_ms": 92,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 333,
+        "arrival_ms": 913,
+        "decode_started_ms": 914,
+        "decode_completed_ms": 1011,
+        "prepared_ms": 1029,
+        "prepare_ms": 97,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 334,
+        "arrival_ms": 996,
+        "decode_started_ms": 1029,
+        "decode_completed_ms": 1129,
+        "prepared_ms": 1146,
+        "prepare_ms": 100,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 335,
+        "arrival_ms": 1090,
+        "decode_started_ms": 1146,
+        "decode_completed_ms": 1248.0,
+        "prepared_ms": 1265,
+        "prepare_ms": 102.0,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 336,
+        "arrival_ms": 1187,
+        "decode_started_ms": 1265,
+        "decode_completed_ms": 1374,
+        "prepared_ms": 1396,
+        "prepare_ms": 109,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 337,
+        "arrival_ms": 1305,
+        "decode_started_ms": null,
+        "decode_completed_ms": null,
+        "prepared_ms": null,
+        "prepare_ms": null,
+        "status": "skipped",
+        "skip_reason": "replaced_by_newer_due_candidate"
+      },
+      {
+        "candidate_index": 338,
+        "arrival_ms": 1395,
+        "decode_started_ms": 1396,
+        "decode_completed_ms": 1403,
+        "prepared_ms": 1421.0,
+        "prepare_ms": 7,
+        "status": "registered",
+        "skip_reason": null
+      }
+    ]
+  }
+]

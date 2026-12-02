@@ -1,6 +1,7 @@
 """Local camera/video test page with switchable pose models and fall events."""
 # ruff: noqa: E402  # The script extends sys.path before importing local runtimes.
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -39,6 +40,7 @@ from fallpre.weekly.webcam_pose_recovery import LivePoseRecovery
 from fallpre.weekly.webcam_quality import LiveCameraQuality
 from fallpre.weekly.webcam_rgb_fall import LiveRgbFall
 from fallpre.weekly.webcam_rgb_model import RgbFallBackend, model_available, model_spec
+from fallpre.weekly.webcam_fall_reminder import LiveFallReminder
 from fallpre.weekly.webcam_risk_points import LiveRiskTransitionPoints
 
 POSE_MODELS = {
@@ -66,6 +68,7 @@ class LiveSession:
         self.actions = LiveActions(action_model)
         self.behavior = BehaviorAxes()
         self.risk_points = LiveRiskTransitionPoints()
+        self.fall_reminder = LiveFallReminder()
         self.fall = LiveFallDetector()
         self.fall_target = LiveFallSubject()
         self.pose_recovery = LivePoseRecovery()
@@ -166,6 +169,9 @@ class LiveSession:
             source_time, action, result['behavior'],
             result['fall'] if self.fall_mode == 'rgb' else {}, result.get('rgb_diagnostics', {}),
             camera_stable=quality['camera_stable'])
+        result['fall_reminder'] = self.fall_reminder.update(
+            source_time, result['fall'], result.get('rgb_diagnostics', {}).get('reminder_observation'),
+            camera_stable=quality['camera_stable'])
         result['decision_context'] = decision_context(result, source_time)
 
 
@@ -195,6 +201,9 @@ class PoseEngine:
         self.rgb_backend = None
         torch.set_num_threads(2)
         self.models, self.model_metadata = {}, {}
+        # Only the stateless per-frame pose and RGB model calls may overlap.
+        # The LiveSession / trackers / temporal models remain on the HTTP thread.
+        self.pair_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='frame-detector')
         self.action_model = CompletionModel.load(resource_path('action-v7'))
         self.streams = {}
         self.lock = threading.Lock()
@@ -281,6 +290,7 @@ class PoseEngine:
             self.stop_stream(key)
         if self.temporal_service is not None:
             self.temporal_service.close()
+        self.pair_executor.shutdown(wait=True, cancel_futures=True)
 
     def available_models(self):
         return [dict(id=name, label=label, available=(ROOT / 'models' / f'{name}.pt').is_file())
@@ -323,12 +333,16 @@ class PoseEngine:
                     width=image.shape[1], height=image.shape[0], device=self.device,
                     model=dict(self.model_metadata[model_id]))
 
-    def infer_live(self, image, stream_id, source_time, model_id=None, source_type='camera', fall_mode=None):
+    def infer_live(self, image, stream_id, source_time, model_id=None, source_type='camera', fall_mode=None,
+                   inference_strategy='serial'):
         visual_started = time.perf_counter()
         model_id = model_id or self.default_model
         fall_mode = fall_mode or getattr(self, 'default_fall_mode', 'pose')
-        if model_id not in POSE_MODELS or source_type not in {'camera', 'video'} or fall_mode not in {'pose', 'rgb'}:
+        if (model_id not in POSE_MODELS or source_type not in {'camera', 'video'}
+                or fall_mode not in {'pose', 'rgb'} or inference_strategy not in {'serial', 'parallel'}):
             raise ValueError('不支持的模型或输入来源')
+        if inference_strategy == 'parallel' and (source_type != 'video' or fall_mode != 'rgb'):
+            raise ValueError('姿态与 RGB 并行实验仅支持本地视频 RGB 模式')
         if not math.isfinite(source_time) or source_time < 0:
             raise ValueError('输入时间戳必须是非负有限数')
         now = time.monotonic()
@@ -348,17 +362,58 @@ class PoseEngine:
             raise ValueError('切换模型、跌倒模式或输入来源前请停止并重新启动测试')
         if state.last_t is not None and source_time <= state.last_t:
             raise ValueError('重复或倒退的摄像头时间戳，请重新启动')
-        result = self.infer(image, model_id)
-        start = time.perf_counter()
         rgb_result = None
-        if fall_mode == 'rgb':
-            if self.rgb_backend is None:
-                self.rgb_backend = RgbFallBackend(self.device)
-            rgb_result = self.rgb_backend.infer(image)
+        pair_started = time.perf_counter()
+        if fall_mode == 'rgb' and self.rgb_backend is None:
+            self.rgb_backend = RgbFallBackend(self.device)
+        if inference_strategy == 'parallel':
+            submitted = time.perf_counter()
+
+            def timed_call(fn):
+                started = time.perf_counter()
+                value = fn()
+                return value, started, time.perf_counter()
+
+            pose_future = self.pair_executor.submit(timed_call, lambda: self.infer(image, model_id))
+            rgb_future = self.pair_executor.submit(timed_call, lambda: self.rgb_backend.infer(image))
+            pose_pack = pose_future.result()
+            rgb_pack = rgb_future.result()
+            result, pose_started, pose_finished = pose_pack
+            rgb_result, rgb_started, rgb_finished = rgb_pack
+            inference_pair = {
+                'strategy': 'parallel', 'same_source_frame': True,
+                'pose_queue_ms': max(0.0, (pose_started-submitted)*1000),
+                'rgb_queue_ms': max(0.0, (rgb_started-submitted)*1000),
+                'pose_wall_ms': (pose_finished-pose_started)*1000,
+                'rgb_wall_ms': (rgb_finished-rgb_started)*1000,
+                'parallel_wall_ms': (time.perf_counter()-pair_started)*1000,
+                'sum_detector_wall_ms': ((pose_finished-pose_started)+(rgb_finished-rgb_started))*1000,
+            }
+            inference_pair['overlap_ms'] = max(0.0, inference_pair['sum_detector_wall_ms']-inference_pair['parallel_wall_ms'])
+        else:
+            pose_started = time.perf_counter()
+            result = self.infer(image, model_id)
+            pose_finished = time.perf_counter()
+            if fall_mode == 'rgb':
+                rgb_started = time.perf_counter()
+                rgb_result = self.rgb_backend.infer(image)
+                rgb_finished = time.perf_counter()
+            else:
+                rgb_started = rgb_finished = pose_finished
+            inference_pair = {
+                'strategy': 'serial', 'same_source_frame': True,
+                'pose_queue_ms': 0.0, 'rgb_queue_ms': 0.0,
+                'pose_wall_ms': (pose_finished-pose_started)*1000,
+                'rgb_wall_ms': (rgb_finished-rgb_started)*1000 if fall_mode == 'rgb' else 0.0,
+                'parallel_wall_ms': (time.perf_counter()-pair_started)*1000,
+                'sum_detector_wall_ms': (pose_finished-pose_started+rgb_finished-rgb_started)*1000,
+                'overlap_ms': 0.0,
+            }
+        update_started = time.perf_counter()
         state.update(image, result, source_time,
                      recover_infer=(lambda view: self.infer(view, model_id)['persons']) if fall_mode == 'pose' else None,
                      rgb_result=rgb_result)
-        result['action_ms'] = (time.perf_counter() - start) * 1000
+        result['action_ms'] = (time.perf_counter() - update_started) * 1000
         if state.temporal is not None:
             result['temporal'] = state.temporal.update(result, source_time)
         if state.fusion is not None:
@@ -377,6 +432,7 @@ class PoseEngine:
             result['decision_context'] = candidate['decision_context']
         self.streams[stream_id] = (state, now)
         result['local_visual_ms'] = (time.perf_counter() - visual_started) * 1000
+        result['inference_pair'] = inference_pair
         return result
 
 
@@ -390,11 +446,32 @@ def decode_frame(body):
     return image
 
 
+def video_frame_diagnostics(image_bytes, image, client_frame=None):
+    """Return scalar-only input diagnostics for explicitly probed local-video frames."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    sample = cv2.resize(gray, (64, 36), interpolation=cv2.INTER_AREA)
+    values = sample.reshape(-1)
+    histogram = np.histogram(values, bins=16, range=(0,256))[0].astype(int).tolist()
+    return {
+        "request_id": (client_frame or {}).get("request_id"),
+        "client_frame": client_frame or {},
+        "jpeg_bytes": len(image_bytes),
+        "jpeg_sha256": hashlib.sha256(image_bytes).hexdigest(),
+        "decoded_width": int(image.shape[1]), "decoded_height": int(image.shape[0]),
+        "decoded_probe_width": 64, "decoded_probe_height": 36,
+        "decoded_mean_luma": round(float(np.mean(values)), 2),
+        "decoded_dark_fraction_lt25": round(float(np.mean(values < 25)), 4),
+        "decoded_bright_fraction_gt245": round(float(np.mean(values > 245)), 4),
+        "decoded_luma_histogram_16bin": histogram,
+    }
+
+
 def make_handler(engine, port, token, agent_runtime=None):
     allowed_hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
     allowed_origins = {f'http://{h}' for h in allowed_hosts}
     page = (ROOT / 'assets/webcam/index.html').read_text().replace('__SESSION_TOKEN__', token)
     recording_script = (ROOT / 'assets/webcam/recording.js').read_text()
+    camera_acceptance_script = (ROOT / 'assets/webcam/camera-acceptance.js').read_text()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -490,10 +567,12 @@ def make_handler(engine, port, token, agent_runtime=None):
                     except BaseException as error:
                         return self.agent_error(error)
                 return self.reply(404, {'error': 'Not found', 'code': 'NOT_FOUND'})
-            if self.path == '/':
+            if parsed.path == '/':
                 return self.reply(200, page, 'text/html; charset=utf-8')
             if self.path == '/recording.js':
                 return self.reply(200, recording_script, 'text/javascript; charset=utf-8')
+            if parsed.path == '/camera-acceptance.js':
+                return self.reply(200, camera_acceptance_script, 'text/javascript; charset=utf-8')
             if self.path == '/comparison':
                 report = COMPARISON_REPORT
                 if report.is_file():
@@ -611,8 +690,12 @@ def make_handler(engine, port, token, agent_runtime=None):
                 model_id = self.headers.get('X-Pose-Model', engine.default_model)
                 source_type = self.headers.get('X-Source-Type', 'camera')
                 fall_mode = self.headers.get('X-Fall-Mode', engine.default_fall_mode)
-                if model_id not in POSE_MODELS or source_type not in {'camera', 'video'} or fall_mode not in {'pose', 'rgb'}:
+                inference_strategy = self.headers.get('X-Inference-Strategy', 'serial')
+                if (model_id not in POSE_MODELS or source_type not in {'camera', 'video'}
+                        or fall_mode not in {'pose', 'rgb'} or inference_strategy not in {'serial', 'parallel'}):
                     raise ValueError('Invalid model/source')
+                if inference_strategy == 'parallel' and (source_type != 'video' or fall_mode != 'rgb'):
+                    raise ValueError('Parallel mode is restricted to local video RGB experiments')
                 source_time = float(self.headers.get('X-Source-Time', 'nan'))
                 if not math.isfinite(source_time) or source_time < 0:
                     raise ValueError('Invalid source time')
@@ -623,6 +706,15 @@ def make_handler(engine, port, token, agent_runtime=None):
                     return self.reply(415, dict(error='需要 JPEG 图像'))
                 image_bytes = self.rfile.read(size)
                 image = decode_frame(image_bytes)
+                video_diagnostic = None
+                diagnostic_header = self.headers.get('X-Video-Diagnostic')
+                if source_type == 'video' and diagnostic_header:
+                    try:
+                        parsed_diagnostic = json.loads(diagnostic_header)
+                        if isinstance(parsed_diagnostic, dict):
+                            video_diagnostic = parsed_diagnostic
+                    except (TypeError, json.JSONDecodeError):
+                        video_diagnostic = {"header_parse_error": True}
             except (ValueError, cv2.error):
                 return self.reply(400, dict(error='无效图像，请重新启动摄像头'))
             agent_run_id = self.headers.get('X-Agent-Run-Id')
@@ -665,7 +757,10 @@ def make_handler(engine, port, token, agent_runtime=None):
                     agent_runtime.finish_frame(claimed_run, source_time, busy, failed=True, http_status=429)
                 return self.reply(429, busy)
             try:
-                result = engine.infer_live(image, stream_id, source_time, model_id, source_type, fall_mode)
+                result = engine.infer_live(image, stream_id, source_time, model_id, source_type, fall_mode,
+                                           inference_strategy)
+                if video_diagnostic is not None:
+                    result['input_diagnostics'] = video_frame_diagnostics(image_bytes, image, video_diagnostic)
                 if claimed_run:
                     envelope, _ = agent_runtime.make_live_envelope(
                         claimed_run, result, source_time=source_time,
@@ -734,6 +829,8 @@ def main():
     parser.add_argument('--agent-db', default='runs/decision-stage04-live/decision-agent.sqlite3',
                         help='Isolated local Agent database; retains the stage-04 HTTP budget across restarts')
     parser.add_argument('--agent-trace', type=Path, help='Write server decision events to a new JSONL file')
+    parser.add_argument('--agent-queue-policy', choices=['baseline', 'candidate'], default='baseline',
+                        help='Pending local Agent queue policy; candidate is experimental, baseline is the demo default')
     parser.add_argument('--fall-head', choices=['cd'], default='cd',
                         help='Live experimental head selection; cd selects D geometry head and retains C diagnostics')
     args = parser.parse_args()
@@ -749,6 +846,8 @@ def main():
         parser.error('--enable-network requires an explicit --provider aliyun')
     if args.provider is not None and not args.agent_enabled:
         parser.error('--provider is available only with --agent-enabled')
+    if args.agent_queue_policy != 'baseline' and not args.agent_enabled:
+        parser.error('--agent-queue-policy candidate requires --agent-enabled')
     if args.provider == 'aliyun' and not args.enable_network:
         parser.error('--provider aliyun requires --enable-network')
     if args.agent_trace:
@@ -771,7 +870,8 @@ def main():
         agent_runtime = AgentRuntime(config, provider=selected_provider, enable_network=args.enable_network,
                                      resource_status=engine.agent_resource_status(),
                                      network_budget=args.agent_http_budget,
-                                     raise_http_budget=args.raise_agent_http_budget, stop_stream=stop_agent_stream)
+                                     raise_http_budget=args.raise_agent_http_budget, stop_stream=stop_agent_stream,
+                                     pending_queue_policy=args.agent_queue_policy)
     server = ThreadingHTTPServer(('127.0.0.1', args.port),
                                  make_handler(engine, args.port, secrets.token_urlsafe(32), agent_runtime))
     server.daemon_threads = True

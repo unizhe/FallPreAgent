@@ -37,26 +37,38 @@ class LiveCameraQuality:
             x1,y1,x2,y2 = np.rint(box).astype(int)
             cv2.rectangle(mask, (x1-8,y1-8), (x2+8,y2+8), 0, -1)
         values = gray[mask>0]
-        metrics = dict(background_pixels=int(values.size))
+        dark_cutoff, bright_cutoff, reject_fraction = 25, 245, .8
+        dark_fraction = float(np.mean(values < dark_cutoff)) if values.size else 1.0
+        bright_fraction = float(np.mean(values > bright_cutoff)) if values.size else 0.0
+        histogram = np.histogram(values, bins=16, range=(0,256))[0].astype(int).tolist() if values.size else [0]*16
+        metrics = dict(background_pixels=int(values.size),
+                       mean_luma=round(float(np.mean(values)),1) if values.size else None,
+                       dark_fraction=round(dark_fraction,4), bright_fraction=round(bright_fraction,4),
+                       luma_histogram=histogram, dark_cutoff=dark_cutoff,
+                       bright_cutoff=bright_cutoff, lighting_reject_fraction=reject_fraction)
         if values.size < 256:
             return None, None, self.result(None,'background_hidden','可见背景不足，暂不能核对相机稳定性',**metrics)
-        if np.mean(values<25)>.8 or np.mean(values>245)>.8:
+        if dark_fraction>reject_fraction or bright_fraction>reject_fraction:
             return None, None, self.result(None,'lighting_unreliable','背景过暗或过曝，暂不能核对相机稳定性',**metrics)
         keys,desc = self.orb.detectAndCompute(gray,mask)
         metrics['current_features'] = 0 if desc is None else len(desc)
         if desc is None or len(desc)<12:
             return None,None,self.result(None,'background_features_missing','背景纹理不足，暂不能核对相机稳定性',**metrics)
-        return keys,desc,None
+        return keys,desc,metrics
 
     def _compare(self, reference, ref_boxes, gray, boxes):
         excluded=ref_boxes+boxes
-        current_keys,current_desc,error=self._features(gray,excluded)
-        if error:return error
-        ref_keys,ref_desc,error=self._features(reference,excluded)
-        if error:return self.result(None,'reference_hidden','起始背景目前无法匹配，等待可见背景',**error['metrics'])
+        current_keys,current_desc,current_metrics=self._features(gray,excluded)
+        if current_metrics and 'code' in current_metrics:return current_metrics
+        ref_keys,ref_desc,reference_metrics=self._features(reference,excluded)
+        if reference_metrics and 'code' in reference_metrics:
+            metrics=dict(current_metrics or {})
+            metrics.update({f'reference_{key}':value for key,value in reference_metrics['metrics'].items()})
+            return self.result(None,'reference_hidden','起始背景目前无法匹配，等待可见背景',**metrics)
         pairs=self.matcher.knnMatch(ref_desc,current_desc,k=2)
         matches=[p[0] for p in pairs if len(p)==2 and p[0].distance<.72*p[1].distance]
-        metrics=dict(current_features=len(current_desc),reference_features=len(ref_desc),matches=len(matches))
+        metrics=dict(current_metrics or {})
+        metrics.update(current_features=len(current_desc),reference_features=len(ref_desc),matches=len(matches))
         if len(matches)<12:
             return self.result(None,'background_matches_missing','背景匹配不足，暂不能确认画面稳定',**metrics)
         origin=np.float32([ref_keys[m.queryIdx].pt for m in matches])
@@ -99,11 +111,11 @@ class LiveCameraQuality:
         gray=cv2.resize(cv2.cvtColor(image,cv2.COLOR_BGR2GRAY),(round(width*scale),round(height*scale)))
         boxes=[np.asarray(p['box'],dtype=float)*scale for p in persons]
         if self.reference is None:
-            _,_,error=self._features(gray,boxes)
-            if error:return finish(error)
+            _,_,features=self._features(gray,boxes)
+            if features and 'code' in features:return finish(features)
             self.reference,self.reference_boxes,self.reference_t=gray.copy(),boxes,t
             self.generation+=1
-            return finish(self.result(None,'reference_warmup','已建立本次背景参考，等待下一帧核对'))
+            return finish(self.result(None,'reference_warmup','已建立本次背景参考，等待下一帧核对',**(features or {})))
         result=self._compare(self.reference,self.reference_boxes,gray,boxes)
         if result['camera_stable'] is False:
             # A single affine-fit outlier must stop current inference but must
@@ -138,8 +150,8 @@ class LiveCameraQuality:
         self.motion_recovery=None
         if self.trusted:return finish(result)
         # Do not declare a new scene stable from a single replacement frame.
-        _,_,error=self._features(gray,boxes)
-        if error:
+        _,_,features=self._features(gray,boxes)
+        if features and 'code' in features:
             self.pending=None
             return finish(result)
         candidate_result=None

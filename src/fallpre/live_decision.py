@@ -322,6 +322,7 @@ def live_observation_envelope(
         "temporal_action": temporal_action,
         "fall_process": fall_process,
         "event": event,
+        "local_reminder_level": (result.get("fall_reminder") or {}).get("level", 0),
         "notification": {"emit": False, "external_action_performed": False},
         "shared_pose_evidence": True,
     }
