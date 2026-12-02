@@ -18,6 +18,7 @@ TESTS = [
     'test_aliyun_decision.py',
     'test_decision_review_regressions.py', 'test_decision_loop.py',
     'test_live_decision.py', 'test_agent_api.py',
+    'test_rise_window.py', 'test_care_followup.py',
 ]
 
 

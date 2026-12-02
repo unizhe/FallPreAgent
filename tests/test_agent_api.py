@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import math
 import sqlite3
 import sys
 import threading
@@ -30,6 +31,49 @@ SPEC.loader.exec_module(service)
 
 CLIENT_A = "client-session-123456"
 CLIENT_B = "client-session-abcdef"
+
+
+def test_webcam_care_infer_to_simulated_handoff(runtime):
+    from fallpre.weekly.webcam_care_cue import TiltedDescentCue
+
+    class SkeletonEngine(FakeEngine):
+        cue = TiltedDescentCue()
+
+        def infer_live(self, image, stream_id, source_time, model_id, source_type, fall_mode,
+                       inference_strategy="serial"):
+            frame = super().infer_live(image, stream_id, source_time, model_id, source_type, fall_mode,
+                                       inference_strategy)
+            t = source_time
+            angle = math.radians(29 + 70*t)
+            hip_y = 155 + 96*t
+            points = [[130, 120, .95] for _ in range(17)]
+            for side, dx in ((0, -8), (1, 8)):
+                points[11+side] = [160+dx, hip_y, .95]
+                points[5+side] = [160+dx+80*math.sin(angle), hip_y-80*math.cos(angle), .95]
+            persons = [dict(box=[75, 30, 270, 310], keypoints=points)]
+            action = dict(label='unknown', target_index=0, selection=dict(target_epoch=1))
+            frame.update(persons=persons, action=action, quality=dict(camera_stable=True),
+                         fall=dict(state='normal'), body_risk=self.cue.update(t, persons, action, True, 320, 320))
+            return frame
+
+    handler = service.make_handler(SkeletonEngine(), 18781, 'test-session-token', runtime)
+    run, _ = create_run(runtime)
+    _, jpeg = cv2.imencode('.jpg', np.zeros((320, 320, 3), np.uint8))
+    for i in range(47):
+        response, _ = _post_agent_frame(handler, run, source_time=i/50, image=jpeg.tobytes())
+        assert response[0] == 200
+    path = '/api/v1/agent/runs/' + run['run_id']
+    status, latest = _dispatch(handler, 'do_GET', path+'/latest', headers=_headers(18781))
+    assert status == 200
+    episode, = latest['care_events']
+    assert [r['action'] for r in episode['actions']] == ['STAND_STEADY_REMINDER', 'REQUEST_CHECK']
+    assert episode['outcome'] == 'persistent_visible_risk' and episode['handoff'] is None
+    accept = path+'/care/'+episode['event_id']+'/accept'
+    assert _dispatch(handler, 'do_POST', accept, {}, _headers(18781, CLIENT_B))[0] == 404
+    status, ack = _dispatch(handler, 'do_POST', accept, {}, _headers(18781))
+    assert status == 200 and ack['simulated']
+    assert _dispatch(handler, 'do_POST', accept, {}, _headers(18781))[1] == ack
+    assert runtime.latest(run['run_id'], CLIENT_A)['care_events'][0]['handoff'] == ack
 
 
 class FakeEngine:
