@@ -42,6 +42,7 @@ from fallpre.weekly.webcam_quality import LiveCameraQuality
 from fallpre.weekly.webcam_rgb_fall import LiveRgbFall
 from fallpre.weekly.webcam_rgb_model import RgbFallBackend, model_available, model_spec
 from fallpre.weekly.webcam_fall_reminder import LiveFallReminder
+from fallpre.weekly.webcam_bedside_step import BedsideStepCue
 from fallpre.weekly.webcam_risk_points import LiveRiskTransitionPoints
 
 POSE_MODELS = {
@@ -71,6 +72,7 @@ class LiveSession:
         self.care_cue = TiltedDescentCue()
         self.risk_points = LiveRiskTransitionPoints()
         self.fall_reminder = LiveFallReminder()
+        self.bedside_step = None
         self.fall = LiveFallDetector()
         self.fall_target = LiveFallSubject()
         self.pose_recovery = LivePoseRecovery()
@@ -339,7 +341,7 @@ class PoseEngine:
                     model=dict(self.model_metadata[model_id]))
 
     def infer_live(self, image, stream_id, source_time, model_id=None, source_type='camera', fall_mode=None,
-                   inference_strategy='serial'):
+                   inference_strategy='serial', bedside_step=False):
         visual_started = time.perf_counter()
         model_id = model_id or self.default_model
         fall_mode = fall_mode or getattr(self, 'default_fall_mode', 'pose')
@@ -362,7 +364,11 @@ class PoseEngine:
                                                  getattr(self, 'fusion_enabled', False),
                                                  getattr(self, 'fall_temporal_enabled', False),
                                                  getattr(self, 'fall_event_fusion_enabled', False)), now)
+            if bedside_step:
+                self.streams[stream_id][0].bedside_step = BedsideStepCue()
         state, _ = self.streams[stream_id]
+        if bedside_step != (state.bedside_step is not None):
+            raise ValueError('切换床边机位前请停止并重新开始')
         if state.model_id != model_id or state.source_type != source_type or state.fall_mode != fall_mode:
             raise ValueError('切换模型、跌倒模式或输入来源前请停止并重新启动测试')
         if state.last_t is not None and source_time <= state.last_t:
@@ -435,6 +441,10 @@ class PoseEngine:
             result['fall_observation'] = candidate['observation']
             result['tool_event'] = candidate['tool_event']
             result['decision_context'] = candidate['decision_context']
+        if state.bedside_step is not None:
+            result['bedside_step'] = state.bedside_step.update(
+                source_time, result['persons'], result.get('pose_fall_observation', result['fall_observation']),
+                result['width'], result['height'], result['quality']['camera_stable'], result['fall']['state'])
         self.streams[stream_id] = (state, now)
         result['local_visual_ms'] = (time.perf_counter() - visual_started) * 1000
         result['inference_pair'] = inference_pair
@@ -702,6 +712,7 @@ def make_handler(engine, port, token, agent_runtime=None):
                 source_type = self.headers.get('X-Source-Type', 'camera')
                 fall_mode = self.headers.get('X-Fall-Mode', engine.default_fall_mode)
                 inference_strategy = self.headers.get('X-Inference-Strategy', 'serial')
+                bedside_options = {'bedside_step': True} if self.headers.get('X-Bedside-Step') == '1' else {}
                 if (model_id not in POSE_MODELS or source_type not in {'camera', 'video'}
                         or fall_mode not in {'pose', 'rgb'} or inference_strategy not in {'serial', 'parallel'}):
                     raise ValueError('Invalid model/source')
@@ -741,7 +752,7 @@ def make_handler(engine, port, token, agent_runtime=None):
                         image_bytes=image_bytes,
                         options={'model_id': model_id, 'source_type': source_type, 'fall_mode': fall_mode,
                                  'imgsz': engine.imgsz, 'device': engine.device,
-                                 'head_variant': engine.decision_head_variant})
+                                 'head_variant': engine.decision_head_variant, **bedside_options})
                     trace_decision('frame_dedupe', run_id=agent_run_id, source_time_s=source_time, status=status)
                     if status == 'completed':
                         return self.reply(cached[0], cached[1])
@@ -769,7 +780,7 @@ def make_handler(engine, port, token, agent_runtime=None):
                 return self.reply(429, busy)
             try:
                 result = engine.infer_live(image, stream_id, source_time, model_id, source_type, fall_mode,
-                                           inference_strategy)
+                                           inference_strategy, **bedside_options)
                 if video_diagnostic is not None:
                     result['input_diagnostics'] = video_frame_diagnostics(image_bytes, image, video_diagnostic)
                 if claimed_run:

@@ -96,6 +96,8 @@ def live_perception_payload(stream, result):
             payload['observation']['observable'] = (result['quality'].get('camera_stable') is True
                 and len(result['persons']) == 1 and result['action'].get('target_index') == 0
                 and payload['identity']['action_epoch'] is not None)
+    if 'bedside_step' in result:
+        payload['bedside_step'] = result['bedside_step']
     return payload
 
 
@@ -195,6 +197,8 @@ class CareLoop:
                 receipt = json.loads(item['body'])
                 actions.append(dict(action=receipt['action_type'], status=receipt['status'],
                                     source_time_s=json.loads(item['decision'])['issued_at_s']))
+                if json.loads(key)[-2] == 'bedside-step':
+                    actions[-1]['reason'] = 'bedside_step'
                 if receipt['action_type'] == 'FALL_ALARM':
                     delivery = self.events.db.execute(
                         'SELECT receipt FROM perception_simulated_deliveries WHERE event_key=?', (key,)).fetchone()
@@ -315,7 +319,8 @@ class CareLoop:
         last_cue = p.get('last_cue', -1e9)
         last_candidate = p.get('last_candidate', -1e9)
         event_decidable = payload['observation'].get('event_decidable') is True
-        cue = seated is not None and label == 'standing_up' and state == 'normal' and t-last_cue >= 30
+        bedside = payload.get('bedside_step')
+        cue = bedside is None and seated is not None and label == 'standing_up' and state == 'normal' and t-last_cue >= 30
         if self.model_reminders:
             cue = cue and event_decidable and t-last_candidate >= 30
         window = p.get('rise_window')
@@ -371,7 +376,11 @@ class CareLoop:
             elif (outcome or not continuous or state != 'normal' or not event_decidable
                   or label not in ('standing_up', 'unknown', 'standing', 'seated')):
                 window.update(ended_at_s=t, ended_by='rise_window_closed')
-        if risk_onset and (not pending or 'reminded_at' not in pending) and t-last_cue >= 30:
+        if (bedside and bedside.get('triggered') and bedside.get('cue_time_s') == t
+                and bedside.get('target_epoch') is not None and state == 'normal'):
+            key = json.dumps([session, stream, bedside['target_epoch'], 'bedside-step', t])
+            receipts.append(self._execute(key, stream, t, 'STAND_STEADY_REMINDER'))
+        elif risk_onset and (not pending or 'reminded_at' not in pending) and t-last_cue >= 30:
             key = pending['key'] if pending else json.dumps([session, stream, epoch, 'body-risk', t])
             receipts.append(self._execute(key, stream, t, 'STAND_STEADY_REMINDER'))
             pending = dict(key=key, t=t, risk_gate=True, reminded_at=t, risk_since=t)

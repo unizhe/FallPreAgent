@@ -55,6 +55,7 @@
  <label class="field video-field" id="video-replay-field" hidden><span>视频时钟</span><select id="video-replay-mode"><option value="full">逐点完整分析</option><option value="realtime_1x">1× 播放 · 10 Hz 候选</option></select></label>
  <label class="field video-field" id="video-capture-schedule-field" hidden><span>1× 取帧调度</span><select id="video-capture-schedule"><option value="serial_capture">推理空闲时取帧</option><option value="overlap_latest">取帧与推理重叠 · 完成已开始帧</option></select></label>
  <label class="field video-field" id="video-inference-field" hidden><span>同帧检测</span><select id="video-inference-strategy"><option value="serial">姿态与 RGB 串行</option><option value="parallel">姿态与 RGB 并行</option></select></label></div>
+ <label><input id="bedside-step-mode" type="checkbox"> 床边机位 · 迈步前提醒</label>
  <div class="controls"><button id="start" type="button" disabled>开始摄像头</button><button id="start-agent" type="button" disabled>开始 Agent</button><button id="stop" type="button" disabled>停止</button><button id="stop-agent" type="button" disabled>停止 Agent</button><button id="record" type="button" disabled>录制 60 秒</button></div>
  <div id="camera-help"><p id="camera-status" class="input-note" role="status">尚未开启摄像头。</p><details id="iphone-help" class="camera-help"><summary>手机连接说明</summary><p>iPhone 与 Mac 登录同一个 Apple 账户，开启“连续互通相机”，将手机稳固放置并锁屏。使用 USB 连接，或打开附近的 Wi-Fi 与蓝牙；点击“刷新设备”，在摄像头下拉列表选择手机后开始。<a href="https://support.apple.com/zh-cn/102546" target="_blank" rel="noopener noreferrer">Apple 接入说明</a></p></details></div>
  <div id="camera-acceptance" class="section" hidden aria-labelledby="camera-acceptance-title">
@@ -88,6 +89,7 @@
  <section id="fall-card" class="summary-card fall-card" data-state="unobservable"><span>跌倒状态</span><strong id="fall-state">等待观测</strong></section>
  </div>
  <p id="fall-reminder" class="fine fall-reminder" role="status" hidden></p>
+ <strong id="bedside-notice" class="fall-reminder" role="status" hidden>先站稳，再迈步。</strong>
 </section>
 <section id="fall-local-alert" class="fall-local-alert" aria-live="assertive" hidden>
  <strong id="fall-local-alert-text">检测到跌倒，请确认是否需要帮助。</strong>
@@ -259,6 +261,8 @@ function fields(value,keys){return Object.fromEntries(keys.map(key=>[key,scalar(
 function number(value){return typeof value==='number'&&Number.isFinite(value)?value:0}
 function fmtTime(t){if(!Number.isFinite(t))return '—';const minutes=Math.floor(t/60);return `${String(minutes).padStart(2,'0')}:${(t%60).toFixed(1).padStart(4,'0')}`}
 function resetPageMeasurements(){
+ clearTimeout(bedsideTimer);$('bedside-notice').hidden=true;
+ lastBedsideCue=null;
  pageMeasurementKeys=createPageMeasurementKeys();
  latestVideoSourceTime=null;
  localFallAlertCurrentId=null;
@@ -725,7 +729,7 @@ function renderCareTimeline(latest){
   for(const receipt of episode.actions){
    const line=document.createElement('p');
    const label=receipt.action==='FALL_ALARM'?(receipt.local_receipt?'本机已收到模拟跌倒报警 · '+receipt.source_event_id:'模拟跌倒报警待回执'):
-    receipt.action==='REQUEST_CHECK'?'模拟请求照护人员查看':'模拟提醒站稳';
+    receipt.action==='REQUEST_CHECK'?'模拟请求照护人员查看':receipt.reason==='bedside_step'?'床边迈步前提醒（已记录）':'模拟提醒站稳';
    line.textContent=fmtTime(receipt.source_time_s)+' · '+label;li.append(line);
   }
   if(episode.outcome){
@@ -812,6 +816,7 @@ async function submitAgentFeedback(label){
 }
 function controls(){
  const busy=active||starting||stopping,videoMode=selectedSource()==='video';
+ $('bedside-step-mode').disabled=busy;
  for(const id of ['source-type','pose-model','fall-mode','camera','refresh','video-file','capture-segment','video-replay-mode','video-capture-schedule','video-inference-strategy'])$(id).disabled=busy||(['pose-model','fall-mode'].includes(id)&&!ready);
  $('start').disabled=busy||!ready||!modelOptions.some(m=>m.id===$('pose-model').value&&m.available)||(videoMode&&!$('video-file').files.length);
  $('start-agent').hidden=!serverStatus?.agent;$('stop-agent').hidden=!serverStatus?.agent;
@@ -1124,6 +1129,10 @@ function updateDiagnostics(result,t,clientTiming=null){
  }
  sample.fall_reminder=result.fall_reminder||null;
  if(session.sourceType==='video'||session.cameraAcceptance)sample.agent=videoAgentObservation(result.agent);
+ if(result.bedside_step){
+  sample.bedside_step=fields(result.bedside_step,['state','target_epoch','triggered','cue_time_s']);
+  sample.bedside_step.display_source_time_s=videoReview.time===null&&!$('bedside-notice').hidden?video.currentTime:null;
+ }
  diagnosticState.samples.push(sample);diagnosticState.received++;if(!diagnosticState.retain_all&&diagnosticState.samples.length>diagnosticLimit)diagnosticState.samples.shift();
  if(d?.summary)diagnosticState.summary=diagnosticSummary(d.summary);if(result.model)diagnosticState.model=fields(result.model,['id','label','sha256']);if(result.fall_model)diagnosticState.fall_model=safeFallModel(result.fall_model);
  const fallState=result.fall?.state||'unobservable';diagnosticState.fall_counts[fallState]=(diagnosticState.fall_counts[fallState]||0)+1;recordEvent(result.fall,t);
@@ -1375,7 +1384,8 @@ function renderResult(result,t,elapsed,clientTiming=null){
  const annotations=draw(capture,result);
  const a=result.action||{},f=result.fall||{},fallState=currentFallState(result);
  const visualCards={action:a.text||actionNames[a.label]||'未知',fallState,
-  fallText:fallDisplayText(result,fallState),temporal:result.temporal,reminder:result.fall_reminder?.active,alarm:localAlarm};
+  fallText:fallDisplayText(result,fallState),temporal:result.temporal,reminder:result.fall_reminder?.active,alarm:localAlarm,
+  bedside:result.bedside_step?.cue_time_s};
  if(videoReview.time===null){
   renderViewStatus(result);
   renderVisualCards(visualCards);
@@ -1430,7 +1440,20 @@ function renderLocalFallAlert(alert,mode='realtime'){
  button.textContent='已知晓';
  recordFallAlertDomWrite({...alert,acknowledged,recovered},mode);
 }
-function renderVisualCards({action,fallState,fallText,temporal,reminder,alarm}){
+let lastBedsideCue=null,bedsideTimer=null;
+function renderBedsideCue(cue){
+ const node=$('bedside-notice'),review=videoReview.time!==null;
+ const age=(review?videoReview.time:video.currentTime)-cue;
+ clearTimeout(bedsideTimer);
+ const maxAge=!review&&lastBedsideCue!==cue ? 0.35 : 1.2;
+ node.hidden=!Number.isFinite(cue)||age<-.001||age>maxAge;
+ if(review)return;
+ if(node.hidden){lastBedsideCue=null;return}
+ lastBedsideCue=cue;
+ bedsideTimer=setTimeout(()=>{node.hidden=true;lastBedsideCue=null},(1.2-age)*1000);
+}
+function renderVisualCards({action,fallState,fallText,temporal,reminder,alarm,bedside}){
+ renderBedsideCue(fallState==='normal'?bedside:null);
  renderFallReminder(fallState==='confirmed'?null:reminder);
  renderLocalFallAlert(alarm,videoReview.time!==null?'review':'realtime');
  $('action').textContent=action;
@@ -1829,6 +1852,7 @@ async function performInference(id,t,pending){
   if(!blob)throw Error('画面转换失败，请重新开始');
   const currentSession=session;request.status='pending';request.sent_performance_ms=performance.now();
   const headers={'Content-Type':'image/jpeg','X-Session-Token':token,'X-Stream-Id':currentSession.streamId,'X-Source-Time':String(t),'X-Pose-Model':currentSession.modelId,'X-Source-Type':currentSession.sourceType,'X-Fall-Mode':currentSession.fallMode||'pose','X-Inference-Strategy':currentSession.inferenceStrategy||'serial'};
+  if(currentSession.bedsideStep)headers['X-Bedside-Step']='1';
   if(videoDiagnostic)headers['X-Video-Diagnostic']=JSON.stringify(videoDiagnostic);
   if(currentSession.agentRunId){headers['X-Agent-Run-Id']=currentSession.agentRunId;headers['X-Client-Session-Id']=agentClientSessionId}
   const response=await fetch('/infer',{method:'POST',headers,body:blob,signal:sessionController.signal});
@@ -2001,6 +2025,7 @@ function stop(note='已停止。画面与本次结果已保留，摄像头已释
  cleanupSession(note,state);return Promise.resolve();
 }
 function cleanupSession(note,state){
+ renderBedsideCue(null);
  finishCameraAcceptance('cleanup');
  const closing=session?.streamId,closingAgentRunId=session?.agentRunId,closingAgentRun=activeAgentRun;run++;active=false;starting=false;sessionController?.abort();sessionController=null;
  if(overlapCaptureSlot?.candidate&&['registered','skipped','failed','cancelled'].indexOf(overlapCaptureSlot.candidate.status)<0){
@@ -2040,6 +2065,7 @@ async function start(recordRequested=false,withAgent=false,acceptanceRequested=f
  const inferenceStrategy=sourceType==='video'&&replayMode==='realtime_1x'?$('video-inference-strategy').value:'serial';
  const captureSchedule=sourceType==='video'&&replayMode==='realtime_1x'?$('video-capture-schedule').value:'serial_capture';
  const id=++run;starting=true;sessionController=new AbortController();session={streamId:crypto.randomUUID(),agentRunId:null,agentEnabled:withAgent,capturePlan:recordRequested&&!acceptanceRequested?snapshotCapturePlan():null,cameraAcceptance:acceptanceRequested,recordRequested,sourceType,videoReplayMode:replayMode,inferenceStrategy,captureSchedule,sourceName:sourceType==='video'?file.name:($('camera').selectedOptions[0]?.textContent||'默认摄像头'),modelId:$('pose-model').value,fallMode:$('fall-mode').value};controls();resetResults();$('session-state').textContent='正在准备输入';message(sourceType==='video'?'正在读取本地视频…':'正在请求摄像头…');
+ session.bedsideStep=$('bedside-step-mode').checked;
  if(!withAgent){
   clearAgentDisplay();
   $('agent-panel').dataset.state='idle';
