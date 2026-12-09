@@ -26,6 +26,8 @@
 .monitor-results .temporal-result strong{font-size:16px}
 .monitor-results .temporal-details{grid-template-columns:1fr;gap:5px}
 .fall-reminder{color:var(--yellow);font-weight:600}
+.solo-review video{display:block;width:min(100%,640px);max-height:340px;margin:10px 0;background:#070c0f}
+.solo-review li{margin:5px 0}.solo-review li button{padding:4px 8px;margin-right:8px}
 .fall-local-alert{border:1px solid #9d555b;border-radius:10px;padding:10px 12px;background:#2a1e23;color:#ffb4b4;font-size:13px}
 .fall-local-alert strong{display:block;margin-bottom:5px}
 .fall-local-alert button{padding:5px 9px;font-size:12px;margin-top:7px}
@@ -56,7 +58,7 @@
  <label class="field video-field" id="video-capture-schedule-field" hidden><span>1× 取帧调度</span><select id="video-capture-schedule"><option value="serial_capture">推理空闲时取帧</option><option value="overlap_latest">取帧与推理重叠 · 完成已开始帧</option></select></label>
  <label class="field video-field" id="video-inference-field" hidden><span>同帧检测</span><select id="video-inference-strategy"><option value="serial">姿态与 RGB 串行</option><option value="parallel">姿态与 RGB 并行</option></select></label></div>
  <label><input id="bedside-step-mode" type="checkbox"> 床边机位 · 迈步前提醒</label>
- <div class="controls"><button id="start" type="button" disabled>开始摄像头</button><button id="start-agent" type="button" disabled>开始 Agent</button><button id="stop" type="button" disabled>停止</button><button id="stop-agent" type="button" disabled>停止 Agent</button><button id="record" type="button" disabled>录制 60 秒</button></div>
+ <div class="controls"><button id="start" type="button" disabled>开始摄像头</button><button id="solo-record" type="button" disabled>单人测试 · 录制 60 秒</button><button id="start-agent" type="button" disabled>开始 Agent</button><button id="stop" type="button" disabled>停止</button><button id="stop-agent" type="button" disabled>停止 Agent</button></div>
  <div id="camera-help"><p id="camera-status" class="input-note" role="status">尚未开启摄像头。</p><details id="iphone-help" class="camera-help"><summary>手机连接说明</summary><p>iPhone 与 Mac 登录同一个 Apple 账户，开启“连续互通相机”，将手机稳固放置并锁屏。使用 USB 连接，或打开附近的 Wi-Fi 与蓝牙；点击“刷新设备”，在摄像头下拉列表选择手机后开始。<a href="https://support.apple.com/zh-cn/102546" target="_blank" rel="noopener noreferrer">Apple 接入说明</a></p></details></div>
  <div id="camera-acceptance" class="section" hidden aria-labelledby="camera-acceptance-title">
   <h2 id="camera-acceptance-title">摄像头现场验收</h2>
@@ -125,7 +127,7 @@
  <p class="fine">云端只接收白名单结构化摘要，不发送图像、视频、完整骨架或自由文本。分数未经校准；ST 与头共享 YOLO 骨架，不是独立传感器确认。</p>
 </div></details>
 <div id="recording-help" class="recording-strip"><div id="recording-status" role="status" aria-live="polite">原始视频与诊断可配套导出。</div></div>
-<section id="recordings-section" class="section" aria-labelledby="recordings-title" hidden><div class="section-head"><h2 id="recordings-title">待保存的录像</h2><small>原始视频 + 对应诊断</small></div><p class="fine">每段独立配对。点击下载 ZIP 后，请确认文件出现在下载文件夹。此处仅暂存在内存，刷新或关闭会清除；也可分别下载视频和 JSON。</p><div id="recordings-list"></div></section>
+<section id="recordings-section" class="section" aria-labelledby="recordings-title" hidden><div class="section-head"><h2 id="recordings-title">本次录像与回看</h2></div><p class="fine">刷新后会清除页内录像。请在下载文件夹确认 ZIP 已保存。</p><div id="recordings-list"></div></section>
 <div class="tool-panels">
 <details class="panel"><summary>设置与机位检查<span>模型 · 摄像头 · 画面条件</span></summary><div class="panel-content">
  <div class="model-grid"><label class="field"><span>姿态模型</span><select id="pose-model" disabled><option value="yolo26n-pose">YOLO26n-Pose</option><option value="yolo11n-pose">YOLO11n-Pose</option></select></label><label class="field"><span>跌倒判断</span><select id="fall-mode" disabled><option value="rgb">独立图像检测</option><option value="pose">仅骨架规则（对照）</option></select></label></div>
@@ -140,6 +142,7 @@
   <p class="fine">自然完成即可，不限定动作次数和秒数。保持视角不变，尽量让头、髋、膝和脚入镜；本轮不用表演真摔。新录像将标记为 v19 正面机位观察协议；旧录像保留原始元数据。新录的独立验证视频在首次评估前不参与调参。姿态、移动、转向分别记录；某一维度看不清时保留该维度的未知。</p>
   <details><summary>查看完整六段录制清单</summary><ol id="capture-checklist"></ol><p class="fine">05、06 请另外各录一次，不照搬前四段顺序；先保留，暂不交给 AI 调整规则。若之后据此修改，它们便不再是独立验证视频。</p></details>
   <p id="capture-config-note" class="fine" role="status"></p>
+  <button id="record" type="button" disabled>按采集计划录制 60 秒</button>
  </div><p class="fine">录制原始画面与诊断，不含标注和声音。60 秒自动停止，完成后下载 ZIP 保存。</p></div></details>
 <details class="panel" id="diagnostics-panel"><summary>诊断与事件记录<span>详细结果 · 导出 JSON</span></summary><div class="panel-content">
  <div class="detail-values"><p>姿态：<b id="behavior-posture">等待观测</b></p><p id="behavior-posture-reason">等待当前人体证据</p><small id="behavior-transition">姿态转换：等待观测</small><p>移动：<b id="behavior-locomotion">等待观测</b> · <span id="behavior-locomotion-reason">等待连续位移与脚步证据</span></p><p>转向：<b id="behavior-turning">等待观测</b> · <span id="behavior-turning-reason">等待躯干方向变化证据</span></p><small id="decision-context-summary">观测与跌倒证据：等待观测</small><small id="behavior-path">路径：等待观测</small><p id="reason">等待观测</p><small id="raw">原始模型：— · 阶段：—</small><small id="resolved">协调后：— · 阶段：—</small><p id="fall-reason">开始测试后，等待连续姿态证据。</p><small id="fall-evidence">尚未确认跌倒目标</small><small id="fall-lifecycle">事件阶段：等待观测</small><small id="fall-event-ids">当前事件：— · 历史最近确认：—</small><small id="fall-source">来源：等待当前观测</small><small id="camera-quality">画面稳定性：等待观测</small></div>
@@ -731,6 +734,12 @@ function renderCareTimeline(latest){
    const label=receipt.action==='FALL_ALARM'?(receipt.local_receipt?'本机已收到模拟跌倒报警 · '+receipt.source_event_id:'模拟跌倒报警待回执'):
     receipt.action==='REQUEST_CHECK'?'模拟请求照护人员查看':receipt.reason==='bedside_step'?'床边迈步前提醒（已记录）':'模拟提醒站稳';
    line.textContent=fmtTime(receipt.source_time_s)+' · '+label;li.append(line);
+   if(session?.soloRecording && session.agentRunId===runId && recording && active){
+    const records=diagnosticState.soloCareReceipts;
+    const key=['care',episode.event_id,receipt.action,Boolean(receipt.local_receipt)].join(':');
+    if(!records.some(row=>row.key===key))
+     records.push({key,label,source_time_s:receipt.source_time_s,display_source_time_s:video.currentTime});
+   }
   }
   if(episode.outcome){
    const note=document.createElement('p');note.textContent=fmtTime(episode.observed_at_s)+' · '+(outcomes[episode.outcome]||episode.outcome);li.append(note);
@@ -828,6 +837,8 @@ function controls(){
  $('capture-plan').hidden=videoMode;$('record').hidden=videoMode;$('recording-help').hidden=videoMode;
  $('capture-config-note').textContent=captureConfigProblem()||'当前录制协议：v19 · YOLO26 · 正面弯腰参照与独立倒卧观察；历史基线另行保留。段落选择在录制期间锁定。';
  $('record').disabled=Boolean(captureConfigProblem())||$('start').disabled||videoMode||!globalThis.MediaRecorder||!globalThis.FallpreRecording;
+ $('solo-record').hidden=videoMode||cameraAcceptancePage;
+ $('solo-record').disabled=$('start').disabled||videoMode||!globalThis.MediaRecorder||!globalThis.FallpreRecording;
  if(!globalThis.MediaRecorder||!globalThis.FallpreRecording)$('recording-status').textContent='当前浏览器无法录像，请使用新版 Chrome 或 Safari。';
  $('start').textContent=videoMode?(diagnosticState.source?.type==='video'&&diagnosticState.received?'重新分析视频':'开始分析视频'):'开始摄像头';
  if(cameraAcceptancePage){
@@ -1179,7 +1190,12 @@ function buildDiagnosticReport(state=diagnosticState,recordingMetadata=null){
   }
  }
  const omitted=Math.max(0,state.received-state.samples.length);
- return JSON.parse(JSON.stringify({schema:'fallpre.webcam.diagnostics',version:9,exported_at:new Date().toISOString(),started_at:state.started_at,ended_at:state.ended_at,source:state.source,model:state.model,fall_mode:state.fall_mode||'pose',fall_model:state.fall_model,temporal_model:state.temporal_model||null,action_pipeline:state.action_pipeline,capture_plan:state.capture_plan||null,summary:state.summary,video_timing:state.video_timing||null,video_experiment:state.video_experiment||null,page_measurements:state.page_measurements||{history_list_insertions:[],main_probability_card_updates:[],main_probability_card_state_transitions:[],projection_polls:[],poll_errors:[],fall_reminder_events:[],fall_alert_transitions:[]},local_fall_alerts:state.local_fall_alerts||[],video_agent_history:state.source?.type==='video'&&session?.agentEnabled?agentHistoryCache:[],camera_agent_history:state.camera_acceptance?agentHistoryCache:[],camera_acceptance:state.camera_acceptance?{...state.camera_acceptance,summary:cameraAcceptanceSummary(state)}:null,fall_summary:{counts:state.fall_counts,statistics:state.fall_statistics,confirmed_event_count:state.events.length,confirmed_events:state.events,transitions:state.fall_events},events:state.events,sample_retention:{limit:state.retain_all?null:diagnosticLimit,retained:state.samples.length,omitted,truncated:omitted>0,description:state.retain_all?'本地视频、录像或现场验收的全部返回观测。未返回和失败请求见 requests。':'最近最多600条标量观测；累计统计覆盖整个会话。'},recording:recordingMetadata,client_config:state.client_config,requests:state.requests||[],notes:['temporal 为 ST-GCN++ 历史窗口分类辅助结果；top3 分数不是跌倒概率，不等于当前单帧动作。融合服务中 fall 为融合事件输出，baseline_fall 保留原事件对照；普通服务保持原判断。','behavior 为独立姿态、移动和转向结果；原动作 label 与跌倒分支单独保留。','risk_points 只记录当前新观察点；普通起身或蹲起不等于危险，黄红点是已经观察到的倒地证据，提前量需结合画面核对。','本地跌倒提醒记录可用证据时刻、规则触发、Safari 实时 DOM 首写及回看首写；本地报警与 Agent 云端三问相互独立。','跌倒报警只在当前已确认事件创建；同一 event_id 去重，确认回看按源时间重建历史展示，不生成新事件。','未知比例不等于识别准确率；没有返回结果的请求不算模型未知。','JSON不包含图像或关键点坐标。'],samples:state.samples}));
+ const report=JSON.parse(JSON.stringify({schema:'fallpre.webcam.diagnostics',version:9,exported_at:new Date().toISOString(),started_at:state.started_at,ended_at:state.ended_at,source:state.source,model:state.model,fall_mode:state.fall_mode||'pose',fall_model:state.fall_model,temporal_model:state.temporal_model||null,action_pipeline:state.action_pipeline,capture_plan:state.capture_plan||null,summary:state.summary,video_timing:state.video_timing||null,video_experiment:state.video_experiment||null,page_measurements:state.page_measurements||{history_list_insertions:[],main_probability_card_updates:[],main_probability_card_state_transitions:[],projection_polls:[],poll_errors:[],fall_reminder_events:[],fall_alert_transitions:[]},local_fall_alerts:state.local_fall_alerts||[],video_agent_history:state.source?.type==='video'&&session?.agentEnabled?agentHistoryCache:[],camera_agent_history:state.camera_acceptance?agentHistoryCache:[],camera_acceptance:state.camera_acceptance?{...state.camera_acceptance,summary:cameraAcceptanceSummary(state)}:null,fall_summary:{counts:state.fall_counts,statistics:state.fall_statistics,confirmed_event_count:state.events.length,confirmed_events:state.events,transitions:state.fall_events},events:state.events,sample_retention:{limit:state.retain_all?null:diagnosticLimit,retained:state.samples.length,omitted,truncated:omitted>0,description:state.retain_all?'本地视频、录像或现场验收的全部返回观测。未返回和失败请求见 requests。':'最近最多600条标量观测；累计统计覆盖整个会话。'},recording:recordingMetadata,client_config:state.client_config,requests:state.requests||[],notes:['temporal 为 ST-GCN++ 历史窗口分类辅助结果；top3 分数不是跌倒概率，不等于当前单帧动作。融合服务中 fall 为融合事件输出，baseline_fall 保留原事件对照；普通服务保持原判断。','behavior 为独立姿态、移动和转向结果；原动作 label 与跌倒分支单独保留。','risk_points 只记录当前新观察点；普通起身或蹲起不等于危险，黄红点是已经观察到的倒地证据，提前量需结合画面核对。','本地跌倒提醒记录可用证据时刻、规则触发、Safari 实时 DOM 首写及回看首写；本地报警与 Agent 云端三问相互独立。','跌倒报警只在当前已确认事件创建；同一 event_id 去重，确认回看按源时间重建历史展示，不生成新事件。','未知比例不等于识别准确率；没有返回结果的请求不算模型未知。','JSON不包含图像或关键点坐标。'],samples:state.samples}));
+ if(state.soloCareReceipts && recordingMetadata){
+  report.care_receipts=state.soloCareReceipts.slice();
+  report.recording_timeline=FallpreRecording.recordingTimeline(report);
+ }
+ return report;
 }
 function downloadBlob(blob,name){
  const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=name;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
@@ -1189,26 +1205,87 @@ function exportDiagnostics(){
  const report=buildDiagnosticReport(diagnosticState,recording?.getMetadata()||diagnosticState.recording||null);
  downloadBlob(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}),`${report.recording?.basename||'fallpre-'+(diagnosticState.model?.id||'diagnostics')+'-'+new Date().toISOString().replace(/[:.]/g,'-')}.json`);
 }
+function soloTimelineCsv(rows){
+ const lines=['事件,录像判定时间（秒）,页面首次显示时间（秒）'];
+ for(const row of rows){
+  const label='"'+row.label.replaceAll('"','""')+'"';
+  lines.push([label,row.at_s,row.displayed_at_s??''].join(','));
+ }
+ return new Blob(['\uFEFF'+lines.join('\r\n')+'\r\n'],{type:'text/csv;charset=utf-8'});
+}
+function addSoloReview(container,blob,report){
+ const review=document.createElement('div');review.className='solo-review';
+ const player=document.createElement('video');
+ if(blob.size){
+  player.controls=true;player.playsInline=true;player.preload='metadata';
+  player.setAttribute('aria-label','单人测试原始录像');
+  player.src=URL.createObjectURL(blob);review.append(player);
+ }
+ const note=document.createElement('p');note.className='fine';
+ const items=report.recording_timeline;
+ note.textContent=!report.samples.length?'未收到识别结果。':!items.length?'本段没有记录到起身、提醒或跌倒事件。':
+  blob.size?'点击判定时间，从事件前 1 秒回看原片。':'本段仅有事件记录。';
+ review.append(note);
+ if(items.length){
+  const list=document.createElement('ol');
+  for(const item of items){
+   const line=document.createElement('li'),time=document.createElement(blob.size?'button':'span');
+   time.textContent=item.at_s.toFixed(2)+' 秒';
+   if(blob.size){
+    time.type='button';
+    time.onclick=()=>{player.currentTime=Math.max(0,item.at_s-1);player.play().catch(()=>{})};
+   }
+   const caption=document.createElement('span');
+   caption.textContent=item.label+(Number.isFinite(item.displayed_at_s)?' · 页面显示 '+item.displayed_at_s.toFixed(2)+' 秒':'');
+   line.append(time,caption);list.append(line);
+  }
+  review.append(list);
+ }
+ container.append(review);
+}
 function keepRecording(result,drain){
- const meta={...result.metadata,requested_duration_s:60,diagnostic_drain:drain,mirror:false,capture_plan:diagnosticState.capture_plan||null};
+ const meta={...result.metadata,solo_test:Boolean(session?.soloRecording),bedside_step_enabled:Boolean(session?.bedsideStep),requested_duration_s:60,diagnostic_drain:drain,mirror:false,capture_plan:diagnosticState.capture_plan||null};
  meta.video_filename=meta.basename+'.'+meta.extension;meta.diagnostics_filename=meta.basename+'.json';
+ const origin=meta.anchors?.requested?.source_video_time_s, end=meta.anchors?.stop_requested?.source_video_time_s;
+ const seconds=meta.solo_test&&Number.isFinite(origin)&&Number.isFinite(end)?end-origin:meta.elapsed_ms/1000;
  diagnosticState.recording=meta;
- const report=buildDiagnosticReport(diagnosticState,meta),json=new Blob([JSON.stringify(report,null,2)],{type:'application/json'});
+ const report=buildDiagnosticReport(diagnosticState,meta);
+ const json=new Blob([JSON.stringify(report,null,2)],{type:'application/json'});
  const entry={id:meta.id,blob:result.blob,json,meta,downloaded:false};savedRecordings.push(entry);
  const row=document.createElement('div');row.className='recording-item';const title=document.createElement('strong'),detail=document.createElement('p'),actions=document.createElement('div'),status=document.createElement('small');actions.className='recording-actions';
- title.textContent=meta.capture_plan?`第 ${meta.capture_plan.id} 段 · ${meta.capture_plan.title} · ${meta.capture_plan.purpose} — ${meta.basename}`:meta.basename;detail.className='fine';detail.textContent=`${(meta.elapsed_ms/1000).toFixed(1)} 秒 · ${(result.blob.size/1048576).toFixed(1)} MB · ${report.samples.length} 次观测 · ${report.model?.label||report.model?.id||'—'}${meta.partial?' · 视频可能不完整':''}${drain.status==='timeout'?' · 最后请求超时，已注明':''}`;
+ title.textContent=meta.capture_plan?`第 ${meta.capture_plan.id} 段 · ${meta.capture_plan.title} · ${meta.capture_plan.purpose} — ${meta.basename}`:meta.basename;detail.className='fine';detail.textContent=`${seconds.toFixed(1)} 秒 · ${(result.blob.size/1048576).toFixed(1)} MB · ${report.samples.length} 次观测 · ${report.model?.label||report.model?.id||'—'}${meta.partial?' · 视频可能不完整':''}${drain.status==='timeout'?' · 最后请求超时，已注明':''}`;
  status.textContent=result.blob.size?'待下载：请保存 ZIP 后再关闭页面。':'未生成有效视频。请保存诊断，换浏览器或重试。';
  const button=(label,handler)=>{const node=document.createElement('button');node.type='button';node.textContent=label;node.onclick=handler;actions.append(node);return node};
- const zip=button('下载视频 + 诊断 ZIP',async()=>{zip.disabled=true;status.textContent='正在整理下载包…';try{const blob=await FallpreRecording.makeStoredZip([{name:meta.video_filename,blob:entry.blob},{name:meta.diagnostics_filename,blob:json},...(meta.capture_plan?[{name:'录制说明.txt',blob:new Blob([`第 ${meta.capture_plan.id} 段：${meta.capture_plan.title}\n用途：${meta.capture_plan.purpose}\n基线：${meta.capture_plan.protocol_id} / ${meta.capture_plan.baseline.action_revision}\n录制提示：${meta.capture_plan.prompt}\n实际时长：${(meta.elapsed_ms/1000).toFixed(1)} 秒；停止原因：${meta.stop_reason}\n提示是采集计划，不是实际动作标签；请按原视频标注。\n历史 05、06 的 v15 独立评估已完成，现已转开发样本；新的验证录像应先冻结评估，再决定是否调参。\n`],{type:'text/plain;charset=utf-8'})}]:[])]);downloadBlob(blob,meta.basename+'.zip');entry.downloaded=true;status.textContent='已发起 ZIP 下载，请确认文件已保存。仍可再次下载。'}catch(error){status.textContent='打包失败：'+error.message+'；请分别下载两个文件。'}finally{zip.disabled=false}});zip.disabled=!result.blob.size;
+ const zip=button(meta.solo_test?'保存单人测试 ZIP':'下载视频 + 诊断 ZIP',async()=>{
+  zip.disabled=true;status.textContent='正在整理下载包…';
+  try{
+   const files=[{name:meta.video_filename,blob:entry.blob},{name:meta.diagnostics_filename,blob:json}];
+   if(meta.solo_test)files.push({name:'事件时间表.csv',blob:soloTimelineCsv(report.recording_timeline)});
+   if(meta.capture_plan){
+    const instructions=`第 ${meta.capture_plan.id} 段：${meta.capture_plan.title}\n用途：${meta.capture_plan.purpose}\n基线：${meta.capture_plan.protocol_id} / ${meta.capture_plan.baseline.action_revision}\n录制提示：${meta.capture_plan.prompt}\n实际时长：${(meta.elapsed_ms/1000).toFixed(1)} 秒；停止原因：${meta.stop_reason}\n提示是采集计划，不是实际动作标签；请按原视频标注。\n历史 05、06 的 v15 独立评估已完成，现已转开发样本；新的验证录像应先冻结评估，再决定是否调参。\n`;
+    files.push({name:'录制说明.txt',blob:new Blob([instructions],{type:'text/plain;charset=utf-8'})});
+   }
+   downloadBlob(await FallpreRecording.makeStoredZip(files),meta.basename+'.zip');
+   entry.downloaded=true;status.textContent='已发起 ZIP 下载，请确认文件已保存。仍可再次下载。';
+  }catch(error){status.textContent='打包失败：'+error.message+'。可重试或分别下载文件。'}
+  finally{zip.disabled=false}
+ });
+ zip.disabled=!result.blob.size;
  const raw=button('单独下载原视频',()=>{downloadBlob(entry.blob,meta.video_filename);entry.videoDownloaded=true;entry.downloaded=Boolean(entry.jsonDownloaded)});raw.disabled=!result.blob.size;
  button('单独下载诊断 JSON',()=>{downloadBlob(json,meta.diagnostics_filename);entry.jsonDownloaded=true;entry.downloaded=!entry.blob.size||Boolean(entry.videoDownloaded)});
  row.append(title,detail,actions,status);$('recordings-list').prepend(row);$('recordings-section').hidden=false;
+ if(meta.solo_test){
+  title.textContent='单人测试 · '+new Date(meta.anchors.requested.wall_time).toLocaleTimeString();
+  addSoloReview(row,result.blob,report);
+  row.scrollIntoView({block:'start'});
+  if(!zip.disabled)zip.click();
+ }
 }
 function startRecording(){
  const id=crypto.randomUUID(),basename=`fallpre-camera-${session.capturePlan?`seg${session.capturePlan.id}-${session.capturePlan.split==='holdout'?'holdout':'dev'}-${session.capturePlan.slug}-`:''}${new Date().toISOString().replace(/[:.]/g,'-')}-${id.slice(0,8)}`;
  recording=new FallpreRecording.RawRecordingSession({stream,video,id,basename,onStop:()=>{if(recording&&!stopping)stop('录像设备已停止，正在整理已收到的内容。','录像结束','recorder_ended')}});
  recording.start();const origin=recording.getMetadata().anchors.requested.performance_ms;recordDeadline=origin+recordingLimitMs;
- const paint=()=>{if(!recording||stopping)return;const elapsed=Math.min(60,Math.max(0,(performance.now()-origin)/1000));$('recording-status').textContent=`● 正在录制 ${elapsed.toFixed(1)} / 60 秒 · 第 ${session.capturePlan?.id||'—'} 段 ${session.capturePlan?.title||''} · 完成后下载配套 ZIP`;if(performance.now()>=recordDeadline)stop('60 秒录像已完成。','录像完成','duration_limit')};
+ const paint=()=>{if(!recording||stopping)return;const elapsed=Math.min(60,Math.max(0,(performance.now()-origin)/1000));$('recording-status').textContent=`● 正在录制 ${elapsed.toFixed(1)} / 60 秒 · ${session.soloRecording?'单人测试，结束后自动打包':session.capturePlan?'第 '+session.capturePlan.id+' 段 '+session.capturePlan.title:'摄像头录像'}`;if(performance.now()>=recordDeadline)stop('60 秒录像已完成。','录像完成','duration_limit')};
  paint();recordTimer=setInterval(paint,100);controls();
 }
 function drainInference(pending,timeoutMs=5000){
@@ -1221,7 +1298,8 @@ async function finishRecording(note,state,reason){
  cleanupSession(note,state);keepRecording(result,drain);recording=null;stopping=false;finishingRecording=null;controls();
  $('export-diagnostics').disabled=false;$('recording-status').textContent=result.blob.size?`已结束 · ${(result.metadata.elapsed_ms/1000).toFixed(1)} 秒 · 请在下方下载视频 + 诊断 ZIP${result.metadata.partial?'（部分视频）':''}`:'录像失败：未收到视频数据，请保存诊断并重试。';
  const interrupted=!['user','duration_limit'].includes(result.metadata.stop_reason),stopLabel={inference_error:'推理请求失败',startup_error:'输入启动失败',page_hidden:'页面转入后台',track_ended:'摄像头断开',recorder_ended:'录像设备结束',recorder_error:'视频编码错误',start_error:'录像启动失败',pagehide:'页面关闭'}[result.metadata.stop_reason]||'设备中断';
- message(result.blob.size?(interrupted?'录像已提前结束（'+stopLabel+'）。已有视频与诊断可下载；'+note:'录像和配套诊断已准备好，请下载 ZIP 保存到电脑。'):'未生成有效视频，错误信息已保留在配套诊断中。',!result.blob.size||result.metadata.partial||interrupted);
+ if(session?.soloRecording && result.blob.size){$('recording-status').textContent='录像已结束，可在下方回看或重新保存 ZIP。'}
+ message(result.blob.size?(interrupted?'录像已提前结束（'+stopLabel+'）。已有视频与诊断可下载；'+note:(session?.soloRecording?'单人测试已结束，可以回看事件。请确认 ZIP 已下载。':'录像和配套诊断已准备好，请下载 ZIP 保存到电脑。')):'未生成有效视频，错误信息已保留在配套诊断中。',!result.blob.size||result.metadata.partial||interrupted);
 }
 function currentFallState(result){
  const f=result.fall,epoch=result.fall_observation?.selection?.target_epoch;
@@ -2052,20 +2130,21 @@ function cleanupSession(note,state){
  if(diagnosticState.received)$('diagnostic-status').textContent=`结果已保留 · ${diagnosticState.received} 次观测 · 可导出诊断`;controls();renderCameraAcceptanceSummary();message(note);
 }
 function handleFailure(error,id){if(run!==id||stopping||error.name==='AbortError')return;stop('测试中断：'+error.message+'。可重新开始。','测试中断 · 结果保留',starting?'startup_error':'inference_error');message('测试中断：'+error.message+'。可重新开始。',true)}
-async function start(recordRequested=false,withAgent=false,acceptanceRequested=false){
- if(serverStatus?.pose_care_default && $('fall-mode').value==='pose')withAgent=true;
+async function start(recordRequested=false,withAgent=false,acceptanceRequested=false,soloRecording=false){
+ if((serverStatus?.pose_care_default && $('fall-mode').value==='pose') || (soloRecording && serverStatus?.agent?.provider==='off'))withAgent=true;
  if(active||starting||stopping||!ready)return;const sourceType=selectedSource(),file=$('video-file').files[0];if(sourceType==='video'&&!file){message('请先选择本地视频。',true);return}
  if(sourceType==='video'&&$('video-replay-mode').value==='realtime_1x'&&$('video-inference-strategy').value!=='serial'){
   message('本轮取帧调度配对固定使用串行 A，请将“同帧检测”设为“姿态与 RGB 串行”。',true);return
  }
  if(withAgent&&!serverStatus?.agent){message('本地服务未启用 Agent API。请使用 --agent-enabled 启动服务。',true);return}
  if(recordRequested&&(sourceType!=='camera'||!globalThis.MediaRecorder||!globalThis.FallpreRecording)){message('当前输入或浏览器不支持录像。',true);return}
- if(recordRequested&&!acceptanceRequested&&captureConfigProblem()){message(captureConfigProblem(),true);return}
+ if(recordRequested&&!acceptanceRequested&&!soloRecording&&captureConfigProblem()){message(captureConfigProblem(),true);return}
  const replayMode=sourceType==='video'?$('video-replay-mode').value:'camera';
  const inferenceStrategy=sourceType==='video'&&replayMode==='realtime_1x'?$('video-inference-strategy').value:'serial';
  const captureSchedule=sourceType==='video'&&replayMode==='realtime_1x'?$('video-capture-schedule').value:'serial_capture';
- const id=++run;starting=true;sessionController=new AbortController();session={streamId:crypto.randomUUID(),agentRunId:null,agentEnabled:withAgent,capturePlan:recordRequested&&!acceptanceRequested?snapshotCapturePlan():null,cameraAcceptance:acceptanceRequested,recordRequested,sourceType,videoReplayMode:replayMode,inferenceStrategy,captureSchedule,sourceName:sourceType==='video'?file.name:($('camera').selectedOptions[0]?.textContent||'默认摄像头'),modelId:$('pose-model').value,fallMode:$('fall-mode').value};controls();resetResults();$('session-state').textContent='正在准备输入';message(sourceType==='video'?'正在读取本地视频…':'正在请求摄像头…');
+ const id=++run;starting=true;sessionController=new AbortController();session={streamId:crypto.randomUUID(),agentRunId:null,agentEnabled:withAgent,soloRecording,capturePlan:recordRequested&&!acceptanceRequested&&!soloRecording?snapshotCapturePlan():null,cameraAcceptance:acceptanceRequested,recordRequested,sourceType,videoReplayMode:replayMode,inferenceStrategy,captureSchedule,sourceName:sourceType==='video'?file.name:($('camera').selectedOptions[0]?.textContent||'默认摄像头'),modelId:$('pose-model').value,fallMode:$('fall-mode').value};controls();resetResults();$('session-state').textContent='正在准备输入';message(sourceType==='video'?'正在读取本地视频…':'正在请求摄像头…');
  session.bedsideStep=$('bedside-step-mode').checked;
+ if(soloRecording)diagnosticState.soloCareReceipts=[];
  if(!withAgent){
   clearAgentDisplay();
   $('agent-panel').dataset.state='idle';
@@ -2124,7 +2203,7 @@ reviewSource.addEventListener('error',()=>{if(videoReview.time!==null)$('view-st
 $('refresh').onclick=()=>refreshCameras(true);navigator.mediaDevices?.addEventListener?.('devicechange',()=>{if(!active&&!starting)refreshCameras(false)});
 $('camera').addEventListener('change',()=>{$('camera-status').textContent='已选择：'+($('camera').selectedOptions[0]?.textContent||'默认摄像头')+'。点击开始。'});
 $('reset-view').onclick=resetView;
-$('start').onclick=()=>start(false);$('start-agent').onclick=()=>start(false,true);$('record').onclick=()=>start(true);$('stop').onclick=()=>stop();$('stop-agent').onclick=()=>stop('Agent 已停止；本次决策历史仍可查看。','Agent 已停止 · 历史保留');$('export-diagnostics').onclick=exportDiagnostics;
+$('solo-record').onclick=()=>start(true,false,false,true);$('start').onclick=()=>start(false);$('start-agent').onclick=()=>start(false,true);$('record').onclick=()=>start(true);$('stop').onclick=()=>stop();$('stop-agent').onclick=()=>stop('Agent 已停止；本次决策历史仍可查看。','Agent 已停止 · 历史保留');$('export-diagnostics').onclick=exportDiagnostics;
 $('acceptance-start').onclick=()=>start($('acceptance-record').checked,true,true);
 $('acceptance-export').onclick=exportDiagnostics;
 $('acceptance-markers').addEventListener('click',event=>{const button=event.target.closest('[data-camera-mark]');if(button)markCameraAcceptance(button.dataset.cameraMark,button.textContent)});

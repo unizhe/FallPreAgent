@@ -707,6 +707,8 @@ test('batch recording rejects a changed baseline or model while ordinary preview
   h.run("$('pose-model').value='yolo26n-pose';serverStatus.action_pipeline.revision='future';controls();");
   assert.equal(h.nodes.get('record').disabled,true);
   assert.equal(h.nodes.get('start').disabled,false);
+  h.run("$('fall-mode').value='pose';controls()");
+  assert.equal(h.nodes.get('solo-record').disabled,false);
   assert.match(h.nodes.get('capture-config-note').textContent,/版本/);
 });
 

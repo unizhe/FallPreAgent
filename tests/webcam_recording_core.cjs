@@ -3,7 +3,26 @@
 // Run: node --test tests/webcam_recording_core.cjs
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {chooseMimeType, videoExtension, RawRecordingSession, makeStoredZip} = require('../assets/webcam/recording.js');
+const {chooseMimeType, videoExtension, RawRecordingSession, makeStoredZip, recordingTimeline} = require('../assets/webcam/recording.js');
+
+test('solo timeline uses the recording clock and distinguishes a visible cue from a late or absent one', () => {
+  const report={recording:{anchors:{requested:{source_video_time_s:10},stop_requested:{source_video_time_s:15}}},
+    samples:[
+      {t:10.5,label:'standing_up',bedside_step:{cue_time_s:10.5}},
+      {t:10.7,label:'standing_up',bedside_step:{cue_time_s:10.5,display_source_time_s:10.8}},
+      {t:11.5,fall:{state:'suspected',candidate_since_s:11.5,target_epoch:1}},
+      {t:11.8,fall:{state:'suspected',candidate_since_s:11.5,target_epoch:1}},
+      {t:14.9,bedside_step:{cue_time_s:14.9,display_source_time_s:null}},
+    ],
+    events:[{event_id:'old',confirmed_at_s:9},{event_id:'A',confirmed_at_s:13}],
+    local_fall_alerts:[{event_id:'A',confirmed_source_time_s:13,first_realtime_dom_write:{video_source_time_s:13.2}}],
+    care_receipts:[{key:'receipt-A',label:'本机模拟报警回执',source_time_s:13,display_source_time_s:13.4}]};
+  assert.deepEqual(recordingTimeline(report).map(e=>[e.label,e.at_s,e.displayed_at_s]),[
+    ['观察到起身',.5,null],['床边提醒 · 先站稳，再迈步',.5,.8],['疑似跌倒',1.5,null],
+    ['确认跌倒 · A',3,3.2],['本机模拟报警回执',3,3.4],['床边提醒 · 先站稳，再迈步',4.9,null],
+  ]);
+  assert.deepEqual(recordingTimeline({...report,samples:[],events:[],local_fall_alerts:[],care_receipts:[]}),[]);
+});
 
 function fakeRecorder({supported = ['video/webm;codecs=vp8'], final = 'tail', brokenStop = false, startError = false} = {}) {
   return class FakeRecorder extends EventTarget {

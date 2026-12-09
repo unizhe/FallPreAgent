@@ -249,7 +249,50 @@
     return new Blob([...localParts, ...directoryParts, end], {type: 'application/zip'});
   }
 
-  const api = {chooseMimeType, videoExtension, RawRecordingSession, makeStoredZip};
+  // Convert the camera's source clock to approximate positions in this recording.
+  function recordingTimeline(report) {
+    const anchors = report.recording?.anchors;
+    const origin = anchors?.requested?.source_video_time_s;
+    const end = anchors?.stop_requested?.source_video_time_s;
+    const rows = new Map();
+    if (!Number.isFinite(origin)) return [];
+    const relative = t => Number.isFinite(t) && t >= origin && (!Number.isFinite(end) || t <= end)
+      ? Math.round((t - origin) * 1000) / 1000 : null;
+    function add(key, label, trigger, display = null) {
+      const at = relative(trigger);
+      if (at === null) return;
+      if (!rows.has(key)) rows.set(key, {label, at_s: at, displayed_at_s: null});
+      const row = rows.get(key);
+      if (row.displayed_at_s === null) row.displayed_at_s = relative(display);
+    }
+    let previous = null, rising = false;
+    for (const sample of report.samples) {
+      const cue = sample.bedside_step;
+      const nowRising = cue?.state === 'rising' || sample.label === 'standing_up';
+      if (nowRising && !rising) add('rise:'+sample.t, '观察到起身', sample.t);
+      rising = nowRising;
+      if (Number.isFinite(cue?.cue_time_s))
+        add('bed:'+cue.cue_time_s, '床边提醒 · 先站稳，再迈步', cue.cue_time_s, cue.display_source_time_s);
+      const fall = sample.fall;
+      if (fall?.state === 'suspected' && (previous?.state !== 'suspected' || previous.target_epoch !== fall.target_epoch)) {
+        const t = Number.isFinite(fall.candidate_since_s) ? fall.candidate_since_s : sample.t;
+        add('suspected:'+fall.target_epoch+':'+t, '疑似跌倒', t);
+      }
+      previous = fall;
+    }
+    for (const cue of report.page_measurements?.fall_reminder_events || [])
+      add('rgb:'+cue.key, cue.text, cue.rule_trigger_source_time_s, cue.first_realtime_write?.video_source_time_s);
+    for (const event of report.events || [])
+      add('fall:'+event.event_id, '确认跌倒 · '+event.event_id, event.confirmed_at_s);
+    for (const alarm of report.local_fall_alerts || [])
+      add('fall:'+alarm.event_id, '确认跌倒 · '+alarm.event_id, alarm.confirmed_source_time_s ?? alarm.trigger_source_time_s,
+          alarm.first_realtime_dom_write?.video_source_time_s);
+    for (const receipt of report.care_receipts || [])
+      add(receipt.key, receipt.label, receipt.source_time_s, receipt.display_source_time_s);
+    return [...rows.values()].sort((a,b) => a.at_s-b.at_s);
+  }
+
+  const api = {chooseMimeType, videoExtension, RawRecordingSession, makeStoredZip, recordingTimeline};
   root.FallpreRecording = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

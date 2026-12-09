@@ -44,7 +44,7 @@ function harness() {
     fmtTime: value => Number.isFinite(value) ? `t${value}` : '—',
   });
   vm.runInContext(`
-    let activeAgentRun={run_id:'run-offline',provider:'off',model:'—',stages:{}};
+    let session=null,activeAgentRun={run_id:'run-offline',provider:'off',model:'—',stages:{}};
     let lastRenderedResult={fall:{state:'normal'}};
     let agentLatestDecisionId=null;
     let agentFeedbackVersion=0;
