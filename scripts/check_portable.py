@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = [
     'test_end_to_end.py', 'test_policy_tools.py', 'test_cli_configuration.py',
     'test_perception_chain.py', 'test_stgcn_fusion.py', 'test_stgcn_fall_evidence.py',
-    'test_fall_event_fusion.py', 'test_webcam_fall_handoff.py',
+    'test_fall_event_fusion.py', 'test_webcam_fall_handoff.py', 'test_webcam_quality.py',
     'test_stgcn_temporal.py', 'test_webcam_temporal.py',
     'test_runtime_resources.py', 'test_source_handoff.py',
     'test_binary_fall_evidence.py', 'test_care_loop.py', 'test_event_interface.py',

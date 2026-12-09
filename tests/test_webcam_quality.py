@@ -116,12 +116,60 @@ def test_unverified_bad_start_reference_recovers_only_after_fixed_candidate_veri
     assert q.update(new,[],.6)['code']=='stable'
 
 
-def test_trusted_reference_is_never_silently_rebased_to_an_unrelated_scene():
+def test_brief_loss_of_trusted_reference_keeps_original():
     q=LiveCameraQuality();q.update(texture(),[],0.);q.update(texture(),[],.1)
     for i in range(2,20):
         assert q.update(other_texture(),[],i*.1)['camera_stable'] is None
     assert q.generation==1
     assert q.update(texture(),[],2.)['camera_stable'] is True
+
+
+def test_new_view_must_settle_after_confirmed_camera_move():
+    q = LiveCameraQuality()
+    original = texture()
+    q.update(original, [], 0.)
+    q.update(original, [], .1)
+
+    def shifted(dx):
+        return cv2.warpAffine(original, np.float32([[1, 0, dx], [0, 1, 0]]), (480, 360))
+
+    for i in range(1, 15):
+        assert q.update(shifted(8+4*i), [], .1+i*.1)['camera_stable'] is False
+    assert q.moved
+    for i in range(1, 11):
+        assert q.update(shifted(70), [], 1.5+i*.1)['camera_stable'] is False
+    recovered = q.update(shifted(70), [], 2.6)
+    assert recovered['code'] == 'reference_recovered' and recovered['camera_stable']
+    assert q.generation == 2 and not q.moved
+    assert q.update(shifted(70), [], 2.7)['code'] == 'stable'
+
+
+def test_prolonged_loss_recovers_only_with_independent_textured_background():
+    q = LiveCameraQuality()
+    q.update(texture(), [], 0.)
+    q.update(texture(), [], .1)
+    new = other_texture()
+    for i in range(2, 27):
+        assert q.update(new, [{'box': [0, 0, 480, 360]}], i*.1)['camera_stable'] is None
+    for i in range(27, 37):
+        assert q.update(new, [], i*.1)['camera_stable'] is None
+    result = q.update(new, [], 3.7)
+    assert result['code'] == 'reference_recovered' and result['camera_stable']
+    assert result['metrics']['reference_generation'] == 2
+
+
+def test_cpu_cadence_can_confirm_motion_then_recover():
+    q = LiveCameraQuality()
+    original = texture()
+    moved = cv2.warpAffine(original, np.float32([[1, 0, 15], [0, 1, 0]]), (480, 360))
+    q.update(original, [], 0.)
+    q.update(original, [], .4)
+    for t in (.8, 1.2, 1.6):
+        assert q.update(moved, [], t)['camera_stable'] is False
+    assert q.moved
+    for t in (2., 2.4, 2.8):
+        assert q.update(moved, [], t)['camera_stable'] is False
+    assert q.update(moved, [], 3.2)['code'] == 'reference_recovered'
 
 
 def test_startup_candidate_drift_and_source_gaps_do_not_count_as_stability():

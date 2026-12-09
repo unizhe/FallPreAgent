@@ -1,15 +1,10 @@
-"""Fixed-camera checks with bounded, independently verified startup recovery."""
+"""Fixed-camera checks and verified reacquisition after startup or camera movement."""
 import cv2
 import numpy as np
 
 
 class LiveCameraQuality:
-    """Only an unverified startup reference may be replaced automatically.
-
-    Reacquisition checks a fixed candidate over multiple real frames and source
-    time. A trusted reference or confirmed camera movement is never overwritten.
-    No pixels are written to disk or exposed in diagnostic exports.
-    """
+    """Verify a fixed background before use, at startup and after confirmed movement."""
     def __init__(self):
         self.reference = None
         self.reference_boxes = []
@@ -18,6 +13,7 @@ class LiveCameraQuality:
         self.trusted = False
         self.pending = None
         self.last_t = None
+        self.last_stable_t = None
         self.reference_t = None
         self.generation = 0
         self.motion_pending = None
@@ -87,29 +83,64 @@ class LiveCameraQuality:
         projected=np.c_[grid,np.ones(len(grid))]@transform.T
         shift=float(np.max(np.linalg.norm(projected-grid,axis=1)))
         metrics.update(background_shift_px=round(shift,3),reference_width=w)
-        if shift>4.:return self.result(False,'camera_moved','检测到相机移动，请固定相机后重新启动测试',**metrics)
+        if shift>4.:return self.result(False,'camera_moved','检测到相机移动，请固定相机',**metrics)
         return self.result(True,'stable','可见背景与本次参考画面一致',**metrics)
+
+    def _verify_replacement(self, gray, boxes, t, waiting):
+        new_view = self.moved or self.trusted
+        if self.pending is not None:
+            candidate = self._compare(self.pending['image'], self.pending['boxes'], gray, boxes)
+            if candidate['camera_stable'] is True:
+                self.pending['count'] += 1
+                dwell = 1.0 if new_view else .35
+                if self.pending['count'] >= 4 and t-self.pending['since'] >= dwell-1e-8:
+                    self.reference = self.pending['image']
+                    self.reference_boxes = self.pending['boxes']
+                    self.reference_t = self.pending['since']
+                    self.generation += 1
+                    self.trusted = True
+                    self.last_stable_t = t
+                    self.moved = False
+                    self.motion_pending = self.motion_recovery = self.pending = None
+                    candidate.update(code='reference_recovered',
+                                     reason='新背景已连续验证，重新开始人体跟踪' if new_view else '启动参考已重新验证')
+                    return candidate
+                if new_view:
+                    waiting['reason'] = '正在核对新背景，稳定后自动恢复跌倒判断'
+                return waiting
+        # Compare every subsequent observation with this fixed frame. Pairwise
+        # agreement alone could count a slow pan as a stationary new camera.
+        _, _, features = self._features(gray, boxes)
+        self.pending = None if 'code' in features else dict(image=gray.copy(), boxes=boxes, since=t, count=1)
+        return waiting
 
     def update(self,image,persons,t=None):
         t=float(t if t is not None else (0. if self.last_t is None else self.last_t+.1))
         if not np.isfinite(t) or t<0 or self.last_t is not None and t<=self.last_t:
             raise ValueError('背景检查时间戳必须递增')
-        if self.last_t is not None and t-self.last_t>.35:
+        # The pose stream can deliver about 2–5 observations/s. Keep a fixed
+        # candidate across valid samples, but never bridge the fall tracker's
+        # half-second continuity limit to accumulate motion or recovery.
+        if self.last_t is not None and t-self.last_t>.50+1e-9:
             self.pending=None
             self.motion_pending=None
             self.motion_recovery=None
         self.last_t=t
         height,width=image.shape[:2]
-        if self.shape is not None and self.shape!=(height,width):self.moved=True
+        if self.shape is not None and self.shape!=(height,width):
+            self.moved=True
+            self.pending=None
         self.shape=(height,width)
         def finish(result):
             result['metrics'].update(reference_generation=self.generation,reference_time_s=self.reference_t,
                                      reference_trusted=self.trusted,reacquisition_count=0 if self.pending is None else self.pending['count'])
             return result
-        if self.moved:return finish(self.result(False,'camera_moved','画面位置或尺寸已变化，请固定相机后重新启动测试'))
         scale=min(1.,480/width)
         gray=cv2.resize(cv2.cvtColor(image,cv2.COLOR_BGR2GRAY),(round(width*scale),round(height*scale)))
         boxes=[np.asarray(p['box'],dtype=float)*scale for p in persons]
+        if self.moved:
+            waiting = self.result(False, 'camera_moved', '机位已变化，正在等待新背景持续稳定')
+            return finish(self._verify_replacement(gray, boxes, t, waiting))
         if self.reference is None:
             _,_,features=self._features(gray,boxes)
             if features and 'code' in features:return finish(features)
@@ -122,12 +153,14 @@ class LiveCameraQuality:
             # not permanently poison a trusted reference. Confirm on real,
             # consecutive source observations, never by rebasing the image.
             self.motion_recovery=None
+            self.pending=None
             if self.motion_pending is None:
                 self.motion_pending=dict(since=t,count=1)
             else:
                 self.motion_pending['count']+=1
             if self.motion_pending['count']>=3 and t-self.motion_pending['since']>=.2-1e-8:
                 self.moved=True
+                result['reason']='已确认机位变化，暂停判断直至新背景稳定'
                 return finish(result)
             result.update(code='camera_motion_pending',reason='背景出现位移证据，暂停判断并等待连续核实')
             return finish(result)
@@ -144,30 +177,12 @@ class LiveCameraQuality:
                     return finish(result)
                 self.motion_recovery=None
             self.trusted=True
+            self.last_stable_t=t
             self.pending=None
             return finish(result)
         self.motion_pending=None
         self.motion_recovery=None
-        if self.trusted:return finish(result)
-        # Do not declare a new scene stable from a single replacement frame.
-        _,_,features=self._features(gray,boxes)
-        if features and 'code' in features:
-            self.pending=None
-            return finish(result)
-        candidate_result=None
-        if self.pending is not None:
-            candidate_result=self._compare(self.pending['image'],self.pending['boxes'],gray,boxes)
-        if candidate_result is None or candidate_result['camera_stable'] is not True:
-            self.pending=dict(image=gray.copy(),boxes=boxes,since=t,count=1)
-            return finish(result)
-        self.pending['count']+=1
-        if self.pending['count']>=4 and t-self.pending['since']>=.35-1e-8:
-            self.reference=self.pending['image']
-            self.reference_boxes=self.pending['boxes']
-            self.reference_t=self.pending['since']
-            self.generation+=1
-            self.trusted=True
-            self.pending=None
-            candidate_result.update(code='reference_recovered',reason='启动参考匹配失败；新参考已连续验证，恢复背景检查')
-            return finish(candidate_result)
-        return finish(result)
+        # A brief obstruction should keep its original reference. After prolonged
+        # loss, independently verify the now visible scene before restarting.
+        if self.trusted and t-self.last_stable_t < 2.0:return finish(result)
+        return finish(self._verify_replacement(gray, boxes, t, result))

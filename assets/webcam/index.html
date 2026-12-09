@@ -1311,6 +1311,8 @@ function fallDisplayText(result,state=currentFallState(result)){
  const f=result.fall||{};
  if(f.state!==state)return fallNames[state];
  if(state==='unobservable'){
+  if(result.fall_observation?.selection?.reason_code==='camera_quality_unavailable' && result.quality?.reason)
+   return result.quality.reason;
   const c=currentDecisionContext(result);
   if(c&&!['confirmed','suspected'].includes(c.fall_evidence_status))return c.text;
   return fallPerson(result)&&f.observed&&f.target_epoch===result.fall_observation?.selection?.target_epoch&&f.lifecycle==='low_posture_ready'?'低位参考待观察':fallNames[state];

@@ -135,6 +135,16 @@ function harness({record = true, fastTimeout = false, deferCapture = false, sour
   };
 }
 
+test('fall card explains a camera-quality pause even when a person is detected', () => {
+  const h=harness();
+  const frame=result();
+  frame.persons=[{}];
+  frame.quality={camera_stable:false,reason:'正在核对新背景，稳定后自动恢复跌倒判断'};
+  frame.fall_observation.selection.reason_code='camera_quality_unavailable';
+  h.context.frame=frame;
+  assert.equal(h.run("fallDisplayText(frame,'unobservable')"),frame.quality.reason);
+});
+
 test('full production script parses and its static DOM references exist', () => {
   new vm.Script(script);
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]);
